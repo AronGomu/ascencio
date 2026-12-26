@@ -46,7 +46,10 @@
   import DuelLog from "./components/duel-field/DuelLog.svelte";
   import LoadingOverlay from "./components/LoadingOverlay.svelte";
   import { downloadDuelDiagnostics } from "./diagnostics/download-diagnostics.ts";
-  import { DuelWorkerClient } from "./DuelWorkerClient.ts";
+  import {
+    DuelWorkerClient,
+    type DuelClientContext,
+  } from "./DuelWorkerClient.ts";
   import {
     createCardImageSourceLibrary,
     type CardImageLease,
@@ -60,7 +63,11 @@
     trivialPromptResponse,
   } from "./prompts/auto-response.ts";
   import { centralPlacementResponse } from "./prompts/auto-placement.ts";
-  import { mapPromptToInteractionSpec } from "./prompts/interaction-spec.ts";
+  import {
+    mapPromptToInteractionSpec,
+    type ActiveInteractionSpec,
+    type InteractionSpec,
+  } from "./prompts/interaction-spec.ts";
   import {
     cardPreviewForCode,
     cardPreviewForPublicCard,
@@ -72,7 +79,10 @@
     reduceEndTurnAutomation,
     type EndTurnAutomationState,
   } from "./presentation/end-turn-automation.ts";
-  import { promptContextMessage } from "./presentation/prompt-context-message.ts";
+  import {
+    promptContextMessage,
+    type PromptMessageSegment,
+  } from "./presentation/prompt-context-message.ts";
   import { promptSurface } from "./prompts/prompt-surface.ts";
   import {
     findSelectableDeck,
@@ -324,14 +334,53 @@
   /* The decision window says what it is asking about, not just what to press.
      Only the app holds all three inputs — the snapshot's chain, the batch's
      events and the card texts — so the line is built once here and handed to
-     whichever surface shows the prompt. */
-  $: promptContextSegments =
-    promptContextMessage({
-      prompt: effectivePrompt,
-      snapshot: $duel.snapshot,
-      events: $duel.presentationEvents.map(({ event }) => event),
-      cardTexts: activeCardTexts,
-    }) ?? [];
+     whichever surface shows the prompt. Memoized like `memoizedBoardResult` so
+     ordinary `"event"` log emissions do not re-map the field or rebuild empty
+     segment arrays. */
+  const EMPTY_PROMPT_CONTEXT_SEGMENTS: readonly PromptMessageSegment[] =
+    Object.freeze([]);
+  let memoPromptContextPrompt: PlayerPrompt | null = null;
+  let memoPromptContextSnapshot: PublicDuelState | null = null;
+  let memoPromptContextEvents: readonly SequencedPresentationEvent[] | null =
+    null;
+  let memoPromptContextCardTexts: ReadonlyMap<number, BoardCardText> | null =
+    null;
+  let memoPromptContextValue: readonly PromptMessageSegment[] =
+    EMPTY_PROMPT_CONTEXT_SEGMENTS;
+  function memoizedPromptContextSegments(
+    prompt: PlayerPrompt | null,
+    snapshot: PublicDuelState | null,
+    presentationEvents: readonly SequencedPresentationEvent[],
+    cardTexts: ReadonlyMap<number, BoardCardText>,
+  ): readonly PromptMessageSegment[] {
+    if (prompt === null || prompt.kind !== "chain" || snapshot === null)
+      return EMPTY_PROMPT_CONTEXT_SEGMENTS;
+    if (
+      prompt === memoPromptContextPrompt &&
+      snapshot === memoPromptContextSnapshot &&
+      presentationEvents === memoPromptContextEvents &&
+      cardTexts === memoPromptContextCardTexts
+    )
+      return memoPromptContextValue;
+    memoPromptContextPrompt = prompt;
+    memoPromptContextSnapshot = snapshot;
+    memoPromptContextEvents = presentationEvents;
+    memoPromptContextCardTexts = cardTexts;
+    memoPromptContextValue =
+      promptContextMessage({
+        prompt,
+        snapshot,
+        events: presentationEvents.map(({ event }) => event),
+        cardTexts,
+      }) ?? EMPTY_PROMPT_CONTEXT_SEGMENTS;
+    return memoPromptContextValue;
+  }
+  $: promptContextSegments = memoizedPromptContextSegments(
+    effectivePrompt,
+    $duel.snapshot,
+    $duel.presentationEvents,
+    activeCardTexts,
+  );
   $: duelViewportOnly =
     layoutProfileConflict === null &&
     (duelBoard !== null || $duel.snapshot !== null) &&
@@ -340,11 +389,67 @@
     diagnosticMessage === null &&
     !$uiSettings.showDuelHud &&
     !$uiSettings.showWorkspace;
-  $: zoneLists =
-    duelBoard === null
-      ? EMPTY_ZONE_LISTS
-      : zoneListsForBoard(duelBoard, $duel.snapshot, activeCardTexts);
-  $: mappedInteractionSpec = mapPromptToInteractionSpec(
+  type DuelBoardValue = Extract<BoardMappingResult, { ok: true }>["value"];
+  let memoZoneListsBoard: DuelBoardValue | null = null;
+  let memoZoneListsSnapshot: PublicDuelState | null = null;
+  let memoZoneListsCardTexts: ReadonlyMap<number, BoardCardText> | null = null;
+  let memoZoneListsValue: ReturnType<typeof zoneListsForBoard> =
+    EMPTY_ZONE_LISTS;
+  function memoizedZoneLists(
+    board: DuelBoardValue | null,
+    snapshot: PublicDuelState | null,
+    cardTexts: ReadonlyMap<number, BoardCardText>,
+  ): ReturnType<typeof zoneListsForBoard> {
+    if (board === null) return EMPTY_ZONE_LISTS;
+    if (
+      board === memoZoneListsBoard &&
+      snapshot === memoZoneListsSnapshot &&
+      cardTexts === memoZoneListsCardTexts
+    )
+      return memoZoneListsValue;
+    memoZoneListsBoard = board;
+    memoZoneListsSnapshot = snapshot;
+    memoZoneListsCardTexts = cardTexts;
+    memoZoneListsValue = zoneListsForBoard(board, snapshot, cardTexts);
+    return memoZoneListsValue;
+  }
+  $: zoneLists = memoizedZoneLists(duelBoard, $duel.snapshot, activeCardTexts);
+
+  let memoSpecPrompt: PlayerPrompt | null = null;
+  let memoSpecSnapshot: PublicDuelState | null = null;
+  let memoSpecBoard: DuelBoardValue | null = null;
+  let memoSpecWorkerGen = -1;
+  let memoSpecSessionGen = -1;
+  let memoSpecValue: InteractionSpec | null = null;
+  function memoizedInteractionSpec(
+    prompt: PlayerPrompt | null,
+    snapshot: PublicDuelState | null,
+    board: DuelBoardValue | null,
+    context: DuelClientContext,
+  ): InteractionSpec {
+    if (
+      memoSpecValue !== null &&
+      prompt === memoSpecPrompt &&
+      snapshot === memoSpecSnapshot &&
+      board === memoSpecBoard &&
+      context.workerGeneration === memoSpecWorkerGen &&
+      context.sessionGeneration === memoSpecSessionGen
+    )
+      return memoSpecValue;
+    memoSpecPrompt = prompt;
+    memoSpecSnapshot = snapshot;
+    memoSpecBoard = board;
+    memoSpecWorkerGen = context.workerGeneration;
+    memoSpecSessionGen = context.sessionGeneration;
+    memoSpecValue = mapPromptToInteractionSpec(
+      prompt,
+      snapshot,
+      board,
+      context,
+    );
+    return memoSpecValue;
+  }
+  $: mappedInteractionSpec = memoizedInteractionSpec(
     effectivePrompt,
     $duel.snapshot,
     duelBoard,
@@ -365,14 +470,34 @@
   /* T16: the target list is joined here, once, from the same sanitized
      snapshot the board came from. `fieldInteractionSpec` is derived from
      `effectivePrompt`, so the layout-conflict gate still holds. */
-  $: offFieldTargets =
-    fieldInteractionSpec === null || $duel.snapshot === null
-      ? EMPTY_OFF_FIELD_TARGETS
-      : offFieldTargetEntries(
-          fieldInteractionSpec,
-          $duel.snapshot,
-          activeCardTexts,
-        );
+  let memoOffFieldSpec: ActiveInteractionSpec | null = null;
+  let memoOffFieldSnapshot: PublicDuelState | null = null;
+  let memoOffFieldCardTexts: ReadonlyMap<number, BoardCardText> | null = null;
+  let memoOffFieldValue: readonly OffFieldTargetEntry[] =
+    EMPTY_OFF_FIELD_TARGETS;
+  function memoizedOffFieldTargets(
+    spec: ActiveInteractionSpec | null,
+    snapshot: PublicDuelState | null,
+    cardTexts: ReadonlyMap<number, BoardCardText>,
+  ): readonly OffFieldTargetEntry[] {
+    if (spec === null || snapshot === null) return EMPTY_OFF_FIELD_TARGETS;
+    if (
+      spec === memoOffFieldSpec &&
+      snapshot === memoOffFieldSnapshot &&
+      cardTexts === memoOffFieldCardTexts
+    )
+      return memoOffFieldValue;
+    memoOffFieldSpec = spec;
+    memoOffFieldSnapshot = snapshot;
+    memoOffFieldCardTexts = cardTexts;
+    memoOffFieldValue = offFieldTargetEntries(spec, snapshot, cardTexts);
+    return memoOffFieldValue;
+  }
+  $: offFieldTargets = memoizedOffFieldTargets(
+    fieldInteractionSpec,
+    $duel.snapshot,
+    activeCardTexts,
+  );
   $: currentPromptSurface = promptSurface(
     effectivePrompt,
     mappedInteractionSpec,

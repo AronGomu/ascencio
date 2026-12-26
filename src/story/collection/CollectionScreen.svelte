@@ -1,13 +1,18 @@
 <script lang="ts">
-  import { onDestroy } from "svelte";
   import type { CardOwnership } from "../../decks/validation/index.ts";
   import type { DeckBuilderCardView } from "../../decks/catalog/index.ts";
   import type { CardPreviewView } from "../../shared-svelte-ui/card-preview/index.ts";
   import type { CardImageSource } from "../../cards/images/index.ts";
   import CardPreviewHost from "../components/CardPreviewHost.svelte";
   import StoryCardTile from "../components/StoryCardTile.svelte";
+  import {
+    computeSectionedGridWindow,
+    measureGridColumns,
+    measureRowGap,
+    type SectionedGridSection,
+  } from "../components/virtual-window.ts";
   import type { ShopRarity } from "../model/story-state.ts";
-  import { byName, groupByRarity } from "./group-by-rarity.ts";
+  import { byName, RARITY_ORDER } from "./group-by-rarity.ts";
   /* Scoped to `.story-app`, so the rarity halo tokens and the button styling
      travel with this screen wherever the shell mounts it. */
   import "../styles.css";
@@ -29,68 +34,123 @@
     readonly owned: number;
   }
 
-  interface CollectionSection {
-    readonly key: string;
-    /** `null` is the one flat list the ungrouped view renders, which carries no
-        heading because there is no tier to name. */
-    readonly rarity: ShopRarity | null;
-    readonly cards: readonly CollectionEntry[];
-  }
-
   /* The whole database is 14,794 cards, so free play's list is never rendered
-     whole: the window grows as the grid is scrolled, exactly as the deck
-     editor's catalog does. Without an observer nothing ever appends, so the
-     cap below is all anything else can show. */
-  const WINDOW_STEP = 60;
+     whole: real browsers window only the visible rows plus overscan so
+     off-screen tiles unmount and release their image leases. Environments
+     without layout observers (JSDOM) retain the bounded `FALLBACK_CAP`. */
+  const SMALL_THRESHOLD = 60;
+  const INITIAL_WINDOW_CAP = 30;
   const FALLBACK_CAP = 200;
+  const OVERSCAN_ROWS = 1;
 
-  const observerSupported = typeof IntersectionObserver === "function";
+  const observerSupported =
+    typeof ResizeObserver === "function" &&
+    typeof IntersectionObserver === "function";
 
   let showAll = false;
   let grouped = true;
   let selected: DeckBuilderCardView | null = null;
-  let visibleCount = WINDOW_STEP;
-  let scroller: HTMLElement | null = null;
-  let sentinel: HTMLElement | null = null;
-  let observer: IntersectionObserver | null = null;
+  let layoutEl: HTMLDivElement | null = null;
+  let scroller: HTMLDivElement | null = null;
+  let trackEl: HTMLDivElement | null = null;
+  let scrollTop = 0;
+  let viewportHeight = 0;
+  let trackOffsetTop = 0;
+  let columns = 6;
+  let rowHeight = 206;
+  let rowGap = 12;
+  let headingHeight = 26;
+  let headingGap = 10;
+  let sectionGap = 20;
+
+  let prevCards: readonly DeckBuilderCardView[] = cards;
+  let prevOwnership: CardOwnership = ownership;
+  let prevShowAll = showAll;
+  let prevGrouped = grouped;
+
+  let cachedEntriesRef: readonly CollectionEntry[] | null = null;
+  let cachedGroupedSections:
+    readonly SectionedGridSection<CollectionEntry>[] | null = null;
+  let cachedUngroupedSections:
+    readonly SectionedGridSection<CollectionEntry>[] | null = null;
 
   $: unlimited = ownership.isUnlimited;
+
+  function syncSourceChanges(
+    nextCards: readonly DeckBuilderCardView[],
+    nextOwnership: CardOwnership,
+    nextShowAll: boolean,
+  ): void {
+    if (
+      nextCards === prevCards &&
+      nextOwnership === prevOwnership &&
+      nextShowAll === prevShowAll
+    )
+      return;
+    const cardsChanged = nextCards !== prevCards;
+    prevCards = nextCards;
+    prevOwnership = nextOwnership;
+    prevShowAll = nextShowAll;
+    if (selected !== null) {
+      if (
+        !nextOwnership.isUnlimited &&
+        !nextShowAll &&
+        nextOwnership.ownedCount(selected.code) <= 0
+      ) {
+        selected = null;
+      } else if (cardsChanged) {
+        const selectedCode = selected.code;
+        let present = false;
+        for (let i = 0; i < nextCards.length; i += 1) {
+          if (nextCards[i]!.code === selectedCode) {
+            present = true;
+            break;
+          }
+        }
+        if (!present) selected = null;
+      }
+    }
+    resetScroll();
+  }
+
+  function syncGroupedChange(nextGrouped: boolean): void {
+    if (nextGrouped === prevGrouped) return;
+    prevGrouped = nextGrouped;
+    resetScroll();
+  }
+
+  /* Verify selected card membership only when the source list inputs change,
+     never on hover/click/focus and without allocating a 14,794-element Set. */
+  $: syncSourceChanges(cards, ownership, showAll);
+  $: syncGroupedChange(grouped);
+
   /* Free play owns everything, so its list is the database and the show-all
      control has nothing to add — it is not offered there at all. */
   $: listed =
     unlimited || showAll
       ? cards
       : cards.filter(({ code }) => ownership.ownedCount(code) > 0);
-  /* Cache membership per list change, never per hover. */
-  $: listedCodes = new Set(listed.map(({ code }) => code));
-  /* A filter that removes the selected card also removes its preview. */
-  $: if (selected !== null && !listedCodes.has(selected.code)) selected = null;
-  /* Deliberately reads neither the selection nor the window: a hover, a click
-     or a scroll must not re-walk the database. */
-  $: entries = listed.map((card): CollectionEntry => ({
-    card,
-    name: card.name,
-    rarity: rarityByCode.get(card.code) ?? "common",
-    owned: unlimited ? 0 : ownership.ownedCount(card.code),
-  }));
-  $: ordered = grouped
-    ? groupByRarity(entries, "common-first").flatMap((group) => group.cards)
-    : [...entries].sort(byName);
-  $: total = ordered.length;
-  $: {
-    /* A list that changed shape starts its window again rather than keeping a
-       count measured against the previous one. */
-    void showAll;
-    void grouped;
-    visibleCount = Math.min(WINDOW_STEP, total);
-  }
-  $: visible = observerSupported
-    ? ordered.slice(0, visibleCount)
-    : ordered.slice(0, FALLBACK_CAP);
+  /* Deliberately reads neither the selection nor the scroll offset: a hover,
+     a click or a scroll must not re-walk the database. */
+  $: entries = buildEntries(listed, rarityByCode, unlimited, ownership);
+  $: total = entries.length;
+  $: sections = resolveSections(entries, grouped);
+  $: gridWindow = computeSectionedGridWindow({
+    sections,
+    columns,
+    rowHeight,
+    rowGap,
+    headingHeight,
+    headingGap,
+    sectionGap,
+    scrollTop: Math.max(0, scrollTop - trackOffsetTop),
+    viewportHeight: observerSupported ? viewportHeight : 0,
+    overscanRows: OVERSCAN_ROWS,
+    smallThreshold: observerSupported ? SMALL_THRESHOLD : FALLBACK_CAP,
+    unmeasuredCap: observerSupported ? INITIAL_WINDOW_CAP : FALLBACK_CAP,
+    includeUnmeasuredPadding: observerSupported,
+  });
   $: truncated = !observerSupported && total > FALLBACK_CAP;
-  /* `ordered` already runs the tiers in order, so a section is a run of equal
-     rarity inside the window rather than a second grouping pass. */
-  $: sections = sectionRuns(visible, grouped);
   $: preview =
     selected === null
       ? null
@@ -104,46 +164,180 @@
           placeholderLabel: "Image unavailable",
         } satisfies CardPreviewView);
 
-  $: observeSentinel(sentinel, scroller);
-
-  onDestroy(() => observer?.disconnect());
-
-  function sectionRuns(
-    windowed: readonly CollectionEntry[],
-    byRarity: boolean,
-  ): readonly CollectionSection[] {
-    if (windowed.length === 0) return [];
-    if (!byRarity) return [{ key: "all", rarity: null, cards: windowed }];
-    const runs: {
-      key: string;
-      rarity: ShopRarity;
-      cards: CollectionEntry[];
-    }[] = [];
-    for (const entry of windowed) {
-      const open = runs.at(-1);
-      if (open !== undefined && open.rarity === entry.rarity)
-        open.cards.push(entry);
-      else
-        runs.push({ key: entry.rarity, rarity: entry.rarity, cards: [entry] });
+  function buildEntries(
+    source: readonly DeckBuilderCardView[],
+    rarities: ReadonlyMap<number, ShopRarity>,
+    isUnlimited: boolean,
+    owner: CardOwnership,
+  ): readonly CollectionEntry[] {
+    const out = new Array<CollectionEntry>(source.length);
+    for (let i = 0; i < source.length; i += 1) {
+      const card = source[i]!;
+      const code = card.code;
+      out[i] = {
+        card,
+        name: card.name,
+        rarity: rarities.get(code) ?? "common",
+        owned: isUnlimited ? 0 : owner.ownedCount(code),
+      };
     }
-    return runs;
+    return out;
   }
 
-  function observeSentinel(
-    element: HTMLElement | null,
-    root: HTMLElement | null,
-  ): void {
-    observer?.disconnect();
-    observer = null;
-    if (!observerSupported || element === null || root === null) return;
-    observer = new IntersectionObserver(
-      (records) => {
-        if (records.some((record) => record.isIntersecting))
-          visibleCount = Math.min(visibleCount + WINDOW_STEP, total);
+  function resolveSections(
+    source: readonly CollectionEntry[],
+    byRarity: boolean,
+  ): readonly SectionedGridSection<CollectionEntry>[] {
+    if (source !== cachedEntriesRef) {
+      cachedEntriesRef = source;
+      cachedGroupedSections = null;
+      cachedUngroupedSections = null;
+    }
+    if (source.length === 0) return [];
+
+    if (byRarity) {
+      if (cachedGroupedSections === null) {
+        const buckets: Partial<Record<ShopRarity, CollectionEntry[]>> =
+          Object.create(null);
+        for (let i = 0; i < source.length; i += 1) {
+          const entry = source[i]!;
+          const bucket = buckets[entry.rarity];
+          if (bucket === undefined) buckets[entry.rarity] = [entry];
+          else bucket.push(entry);
+        }
+        const built: SectionedGridSection<CollectionEntry>[] = [];
+        for (const rarity of RARITY_ORDER) {
+          const bucket = buckets[rarity];
+          if (bucket === undefined) continue;
+          bucket.sort(byName);
+          built.push({ key: rarity, hasHeading: true, items: bucket });
+        }
+        cachedGroupedSections = built;
+      }
+      return cachedGroupedSections;
+    }
+
+    if (cachedUngroupedSections === null) {
+      const sorted = [...source].sort(byName);
+      cachedUngroupedSections = [
+        { key: "all", hasHeading: false, items: sorted },
+      ];
+    }
+    return cachedUngroupedSections;
+  }
+
+  function activeScroller(): HTMLElement | null {
+    if (scroller === null) return layoutEl;
+    if (typeof getComputedStyle === "function") {
+      if (
+        getComputedStyle(scroller).overflowY === "visible" &&
+        layoutEl !== null
+      )
+        return layoutEl;
+    }
+    return scroller;
+  }
+
+  function resetScroll(): void {
+    scrollTop = 0;
+    const host = activeScroller();
+    if (host !== null && host.scrollTop !== 0) host.scrollTop = 0;
+  }
+
+  function measureLayout(): void {
+    if (!observerSupported) return;
+    const host = activeScroller();
+    if (host === null || trackEl === null) return;
+    const nextHeight = host.clientHeight;
+    if (nextHeight > 0 && nextHeight !== viewportHeight) {
+      viewportHeight = nextHeight;
+    }
+    const nextOffset =
+      host === scroller
+        ? 0
+        : Math.max(
+            0,
+            Math.round(
+              trackEl.getBoundingClientRect().top -
+                host.getBoundingClientRect().top +
+                host.scrollTop,
+            ),
+          );
+    if (nextOffset !== trackOffsetTop) trackOffsetTop = nextOffset;
+
+    const tilesGrid = trackEl.querySelector<HTMLElement>(".collection-tiles");
+    if (tilesGrid !== null) {
+      const nextColumns = measureGridColumns(tilesGrid, columns);
+      if (nextColumns !== columns) columns = nextColumns;
+      const nextGap = measureRowGap(tilesGrid, rowGap);
+      if (nextGap !== rowGap) rowGap = nextGap;
+    }
+    const tile = trackEl.querySelector<HTMLElement>(".collection-tile");
+    if (tile !== null) {
+      const measured = Math.round(tile.getBoundingClientRect().height);
+      if (measured > 40 && measured !== rowHeight) rowHeight = measured;
+    }
+    const heading = trackEl.querySelector<HTMLElement>(".collection-rarity");
+    if (heading !== null) {
+      const rect = heading.getBoundingClientRect();
+      const measuredHeading = Math.round(rect.height);
+      if (measuredHeading > 10 && measuredHeading !== headingHeight) {
+        headingHeight = measuredHeading;
+      }
+      if (typeof getComputedStyle === "function") {
+        const mb = Number.parseFloat(getComputedStyle(heading).marginBottom);
+        if (Number.isFinite(mb) && mb >= 0 && Math.round(mb) !== headingGap) {
+          headingGap = Math.round(mb);
+        }
+      }
+    }
+    const section = trackEl.querySelector<HTMLElement>(".collection-section");
+    if (section !== null && typeof getComputedStyle === "function") {
+      const mb = Number.parseFloat(getComputedStyle(section).marginBottom);
+      if (Number.isFinite(mb) && mb >= 0 && Math.round(mb) !== sectionGap) {
+        sectionGap = Math.round(mb);
+      }
+    }
+  }
+
+  function observeGrid(node: HTMLDivElement): { destroy: () => void } {
+    scroller = node;
+    if (!observerSupported) {
+      return {
+        destroy: () => {
+          if (scroller === node) scroller = null;
+        },
+      };
+    }
+    let frame = 0;
+    measureLayout();
+    if (typeof requestAnimationFrame === "function") {
+      frame = requestAnimationFrame(() => {
+        frame = 0;
+        measureLayout();
+      });
+    }
+    const resizeObserver = new ResizeObserver(measureLayout);
+    resizeObserver.observe(node);
+    if (layoutEl !== null) resizeObserver.observe(layoutEl);
+    return {
+      destroy: () => {
+        if (frame !== 0 && typeof cancelAnimationFrame === "function") {
+          cancelAnimationFrame(frame);
+        }
+        resizeObserver.disconnect();
+        if (scroller === node) scroller = null;
       },
-      { root, rootMargin: "200px" },
-    );
-    observer.observe(element);
+    };
+  }
+
+  function handleScroll(event: Event): void {
+    if (!observerSupported) return;
+    const target = event.currentTarget as HTMLElement | null;
+    const host = activeScroller();
+    if (target === null || host !== target) return;
+    const next = target.scrollTop;
+    if (next !== scrollTop) scrollTop = next;
   }
 
   function select(card: DeckBuilderCardView): void {
@@ -184,11 +378,16 @@
       Group by rarity
     </label>
     <p class="collection-summary" data-cy="collection-summary">
-      {visible.length} of {total} cards
+      {gridWindow.renderedCount} of {total} cards
     </p>
   </div>
 
-  <div class="collection-layout" data-cy="collection-layout">
+  <div
+    class="collection-layout"
+    data-cy="collection-layout"
+    bind:this={layoutEl}
+    onscroll={handleScroll}
+  >
     <aside class="collection-preview" data-cy="collection-preview">
       <CardPreviewHost
         code={selected?.code ?? null}
@@ -199,7 +398,12 @@
       />
     </aside>
 
-    <div class="collection-grid" data-cy="collection-grid" bind:this={scroller}>
+    <div
+      class="collection-grid"
+      data-cy="collection-grid"
+      use:observeGrid
+      onscroll={handleScroll}
+    >
       {#if total === 0}
         <p class="collection-empty" data-cy="collection-empty">
           {unlimited
@@ -207,66 +411,75 @@
             : "You do not own any cards yet."}
         </p>
       {/if}
-      {#each sections as section (section.key)}
-        <section
-          class="collection-section"
-          data-cy={`collection-section-${section.key}`}
-        >
-          {#if section.rarity !== null}
-            <h2
-              class="collection-rarity rarity-halo"
-              data-rarity={section.rarity}
-              data-cy={`collection-rarity-${section.rarity}`}
-            >
-              {section.rarity}
-            </h2>
-          {/if}
-          <div
-            class="collection-tiles"
-            data-cy={`collection-tiles-${section.key}`}
-          >
-            {#each section.cards as entry (entry.card.code)}
-              <button
-                type="button"
-                class="collection-tile rarity-halo"
-                class:collection-tile--unowned={!unlimited && entry.owned === 0}
-                data-rarity={entry.rarity}
-                data-cy={`collection-card-${entry.card.code}`}
-                aria-label={entry.name}
-                onclick={() => select(entry.card)}
-                onmouseenter={() => select(entry.card)}
-                onfocus={() => select(entry.card)}
-              >
-                <StoryCardTile
-                  name={entry.name}
-                  imageUrl={entry.card.imageUrl}
-                  code={entry.card.code}
-                  {imageSource}
-                  dataCyPrefix="collection"
-                  dataCyId={entry.card.code}
-                />
-                <span
-                  class="tile-name"
-                  data-cy={`collection-name-${entry.card.code}`}
-                  >{entry.name}</span
-                >
-                {#if entry.owned > 0}
-                  <span
-                    class="tile-count"
-                    data-cy={`collection-count-${entry.card.code}`}
-                    >{entry.owned}</span
-                  >
-                {/if}
-              </button>
-            {/each}
-          </div>
-        </section>
-      {/each}
       <div
-        class="collection-sentinel"
-        data-cy="collection-sentinel"
-        bind:this={sentinel}
-      ></div>
+        class="collection-virtual-track"
+        data-cy="collection-virtual-track"
+        bind:this={trackEl}
+        style:padding-top={gridWindow.paddingTop > 0
+          ? `${gridWindow.paddingTop}px`
+          : undefined}
+        style:padding-bottom={gridWindow.paddingBottom > 0
+          ? `${gridWindow.paddingBottom}px`
+          : undefined}
+      >
+        {#each gridWindow.sections as section (section.key)}
+          <section
+            class="collection-section"
+            data-cy={`collection-section-${section.key}`}
+          >
+            {#if section.showHeading}
+              <h2
+                class="collection-rarity rarity-halo"
+                data-rarity={section.key}
+                data-cy={`collection-rarity-${section.key}`}
+              >
+                {section.key}
+              </h2>
+            {/if}
+            <div
+              class="collection-tiles"
+              data-cy={`collection-tiles-${section.key}`}
+            >
+              {#each section.items as entry (entry.card.code)}
+                <button
+                  type="button"
+                  class="collection-tile rarity-halo"
+                  class:collection-tile--unowned={!unlimited &&
+                    entry.owned === 0}
+                  data-rarity={entry.rarity}
+                  data-cy={`collection-card-${entry.card.code}`}
+                  aria-label={entry.name}
+                  onclick={() => select(entry.card)}
+                  onmouseenter={() => select(entry.card)}
+                  onfocus={() => select(entry.card)}
+                >
+                  <StoryCardTile
+                    name={entry.name}
+                    imageUrl={entry.card.imageUrl}
+                    code={entry.card.code}
+                    {imageSource}
+                    dataCyPrefix="collection"
+                    dataCyId={entry.card.code}
+                  />
+                  <span
+                    class="tile-name"
+                    data-cy={`collection-name-${entry.card.code}`}
+                    >{entry.name}</span
+                  >
+                  {#if entry.owned > 0}
+                    <span
+                      class="tile-count"
+                      data-cy={`collection-count-${entry.card.code}`}
+                      >{entry.owned}</span
+                    >
+                  {/if}
+                </button>
+              {/each}
+            </div>
+          </section>
+        {/each}
+      </div>
+      <div class="collection-sentinel" data-cy="collection-sentinel"></div>
       {#if truncated}
         <p class="collection-truncated" data-cy="collection-truncated">
           Showing the first {FALLBACK_CAP} of {total} cards.

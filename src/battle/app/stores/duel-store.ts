@@ -655,25 +655,34 @@ function appendDuelLog(
   existing: readonly DuelLogEntry[],
   entry: Extract<DuelLogEntry, { readonly kind: "activity" }>,
 ): readonly DuelLogEntry[] {
-  // Spread before slice: V8's PACKED_FROZEN_ELEMENTS uses a slow path for slice.
-  const activities =
-    existing[0]?.kind === "truncated" ? [...existing].slice(1) : existing;
-  const appended = [...activities, entry];
-  if (
-    existing[0]?.kind !== "truncated" &&
-    appended.length <= MAXIMUM_DUEL_LOG_ENTRIES
-  ) {
-    return Object.freeze(appended);
+  const truncated = existing[0]?.kind === "truncated";
+  const length = existing.length;
+  if (!truncated && length < MAXIMUM_DUEL_LOG_ENTRIES) {
+    // Pre-fill keeps V8 PACKED_ELEMENTS before Object.freeze.
+    const next = new Array<DuelLogEntry>(length + 1).fill(entry);
+    for (let index = 0; index < length; index += 1)
+      next[index] = existing[index]!;
+    return Object.freeze(next);
   }
-  const retained = appended.slice(-(MAXIMUM_DUEL_LOG_ENTRIES - 1));
-  const omittedCount = entry.logSequence - retained.length;
+  const retainedCount = Math.min(
+    MAXIMUM_DUEL_LOG_ENTRIES - 1,
+    (truncated ? length - 1 : length) + 1,
+  );
+  const copyCount = retainedCount - 1;
+  const sourceStart = length - copyCount;
+  const omittedCount = entry.logSequence - retainedCount;
   const marker = Object.freeze({
     kind: "truncated" as const,
     logSequence: 0 as const,
     omittedCount,
     text: `${omittedCount} earlier duel event${omittedCount === 1 ? "" : "s"} omitted.`,
   });
-  return Object.freeze([marker, ...retained]);
+  const next = new Array<DuelLogEntry>(retainedCount + 1).fill(marker);
+  for (let index = 0; index < copyCount; index += 1) {
+    next[index + 1] = existing[sourceStart + index]!;
+  }
+  next[retainedCount] = entry;
+  return Object.freeze(next);
 }
 
 function activeInteractionSpec(

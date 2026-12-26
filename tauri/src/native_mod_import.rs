@@ -31,7 +31,7 @@ fn import(root: &Path, source: &str) -> Result<String, String> {
     if bundle.schema_version != 1 || bundle.files.len() > 10_000 {
         return Err("MOD_IMPORT_SCHEMA".into());
     }
-    let mut declared = HashSet::new();
+    let mut declared = HashSet::with_capacity(bundle.files.len());
     let mut required = HashSet::new();
     for key in ["entities", "media"] {
         for entity in bundle.manifest[key].as_array().ok_or("MOD_IMPORT_SCHEMA")? {
@@ -39,21 +39,22 @@ fn import(root: &Path, source: &str) -> Result<String, String> {
             if !crate::native_startup::safe_path(path)
                 || path.split('/').count() > 8
                 || path == "mod.json"
-                || !declared.insert(path.to_string())
+                || !declared.insert(path)
             {
                 return Err("MOD_IMPORT_PATH".into());
             }
             if key == "entities" {
-                required.insert(path.to_string());
+                required.insert(path);
             }
         }
     }
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::with_capacity(bundle.files.len());
     let mut total = 0_usize;
     for file in &bundle.files {
         total += file.bytes.len();
-        if !declared.contains(&file.path)
-            || !seen.insert(file.path.clone())
+        let path = file.path.as_str();
+        if !declared.contains(path)
+            || !seen.insert(path)
             || file.bytes.len() > 64 * 1024 * 1024
             || total > 64 * 1024 * 1024
         {
@@ -72,30 +73,46 @@ fn import(root: &Path, source: &str) -> Result<String, String> {
     let temporary = root.join(format!(".import-{}", uuid::Uuid::new_v4()));
     fs::create_dir(&temporary).map_err(|e| e.to_string())?;
     let result = (|| {
+        // Stage every file into `.import-{uuid}` without serial per-file fsync barriers,
+        // then sync at the publication boundary before and after the atomic directory rename.
+        let mut created_dirs = HashSet::new();
+        created_dirs.insert(temporary.clone());
         for file in &bundle.files {
             let target = temporary.join(&file.path);
-            fs::create_dir_all(target.parent().unwrap()).map_err(|e| e.to_string())?;
+            if let Some(parent) = target.parent() {
+                if !created_dirs.contains(parent) {
+                    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                    created_dirs.insert(parent.to_path_buf());
+                }
+            }
             let mut output = fs::OpenOptions::new()
                 .create_new(true)
                 .write(true)
                 .open(target)
                 .map_err(|e| e.to_string())?;
-            output
-                .write_all(&file.bytes)
-                .and_then(|_| output.sync_all())
-                .map_err(|e| e.to_string())?;
+            output.write_all(&file.bytes).map_err(|e| e.to_string())?;
         }
+        let manifest_bytes =
+            serde_json::to_vec_pretty(&bundle.manifest).map_err(|e| e.to_string())?;
         let mut manifest = fs::OpenOptions::new()
             .create_new(true)
             .write(true)
             .open(temporary.join("mod.json"))
             .map_err(|e| e.to_string())?;
         manifest
-            .write_all(&serde_json::to_vec_pretty(&bundle.manifest).map_err(|e| e.to_string())?)
+            .write_all(&manifest_bytes)
             .and_then(|_| manifest.sync_all())
             .map_err(|e| e.to_string())?;
         drop(manifest);
+        #[cfg(unix)]
+        fs::File::open(&temporary)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|e| e.to_string())?;
         fs::rename(&temporary, root.join(id)).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        fs::File::open(root)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|e| e.to_string())?;
         Ok(id.to_string())
     })();
     if temporary.exists() {
@@ -167,6 +184,56 @@ mod tests {
             import(&root, &unsafe_bundle).unwrap_err(),
             "MOD_IMPORT_PATH"
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn import_stages_multi_dir_bundle_and_cleans_up_temp_dir_on_failure() {
+        let root =
+            std::env::temp_dir().join(format!("ascencio-mod-batch-{}", uuid::Uuid::new_v4()));
+        let mut entities = Vec::new();
+        let mut files = Vec::new();
+        for i in 0..30 {
+            let dir = if i % 2 == 0 { "cards" } else { "scripts" };
+            let path = format!("{dir}/item-{i}.json");
+            entities.push(serde_json::json!({ "path": path }));
+            files.push(serde_json::json!({ "path": path, "bytes": [123, 125] }));
+        }
+        let bundle = serde_json::json!({
+            "schemaVersion": 1,
+            "manifest": { "id": "batch-mod", "entities": entities, "media": [] },
+            "files": files
+        })
+        .to_string();
+        assert_eq!(import(&root, &bundle).unwrap(), "batch-mod");
+        assert!(root.join("batch-mod/mod.json").is_file());
+        assert_eq!(fs::read(root.join("batch-mod/cards/item-0.json")).unwrap(), b"{}");
+        assert_eq!(fs::read(root.join("batch-mod/scripts/item-29.json")).unwrap(), b"{}");
+        assert!(!fs::read_dir(&root)
+            .unwrap()
+            .any(|entry| entry.unwrap().file_name().to_string_lossy().starts_with(".import-")));
+
+        // Force a failure during staging (file path collides with a directory prefix) and confirm cleanup.
+        let colliding = serde_json::json!({
+            "schemaVersion": 1,
+            "manifest": {
+                "id": "broken-mod",
+                "entities": [
+                    { "path": "cards" },
+                    { "path": "cards/nested.json" }
+                ],
+                "media": []
+            },
+            "files": [
+                { "path": "cards", "bytes": [123, 125] },
+                { "path": "cards/nested.json", "bytes": [123, 125] }
+            ]
+        })
+        .to_string();
+        assert!(import(&root, &colliding).is_err());
+        assert!(!root.join("broken-mod").exists());
+        assert!(!fs::read_dir(&root)
+            .unwrap()
+            .any(|entry| entry.unwrap().file_name().to_string_lossy().starts_with(".import-")));
         fs::remove_dir_all(root).unwrap();
     }
 }

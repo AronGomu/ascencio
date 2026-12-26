@@ -10,6 +10,7 @@ import {
 } from "../model/story-state.ts";
 
 import type { StorySlotKey } from "./generation-contracts.ts";
+import type { PersistedStoryState } from "./persisted-story-contracts.ts";
 
 /** Every slot the store recognises. A key outside this list is never written,
     so a forged or future key reads as empty instead of resurrecting a record
@@ -22,11 +23,46 @@ export const STORY_SLOT_KEYS: readonly StorySlotKey[] = Object.freeze([
   "checkpoint:pre-duel",
 ] as const);
 
+const STORY_SLOT_SET = new Set<string>(STORY_SLOT_KEYS);
+const STORY_SCREEN_SET = new Set<string>(STORY_SCREENS);
+const STORY_RARITY_SET = new Set<string>([
+  "common",
+  "rare",
+  "super-rare",
+  "ultra-rare",
+  "secret-rare",
+  "ultimate-rare",
+  "ghost-rare",
+]);
+const STORY_OUTCOME_SET = new Set<unknown>([
+  null,
+  "win",
+  "loss",
+  "abort",
+  "failure",
+]);
+/* Both handoff fields accept `undefined` as well as `null`: a save written
+   before the duel handoff existed carries neither key, and reading that as
+   corruption would cost a player progress this build can resume perfectly
+   well. `restoreStoryState` normalises them on the way back in. */
+const STORY_ENCOUNTER_SET = new Set<unknown>([
+  undefined,
+  null,
+  "old-arena",
+  "archive",
+  "hidden-gate",
+]);
+const VALID_LOCATION_IDS = new Set([
+  "old-arena",
+  "archive",
+  "hidden-gate",
+  "card-shop",
+]);
+const REQUIRED_LOCATION_IDS = ["old-arena", "archive", "hidden-gate"] as const;
+const MAX_SAFE_INT_STRING = "9007199254740991";
+
 export function isStorySlotKey(value: unknown): value is StorySlotKey {
-  return (
-    typeof value === "string" &&
-    (STORY_SLOT_KEYS as readonly string[]).includes(value)
-  );
+  return typeof value === "string" && STORY_SLOT_SET.has(value);
 }
 
 const SCREEN_LABELS: Readonly<Record<StoryScreen, string>> = Object.freeze({
@@ -62,16 +98,6 @@ function isCount(value: unknown): value is number {
    something other than counts, is a record this build must not resume from:
    the economy is the one part of the state a player could otherwise forge. */
 function isEconomy(state: Record<string, unknown>): boolean {
-  const screens = new Set<string>(STORY_SCREENS);
-  const rarities = new Set<string>([
-    "common",
-    "rare",
-    "super-rare",
-    "ultra-rare",
-    "secret-rare",
-    "ultimate-rare",
-    "ghost-rare",
-  ]);
   return (
     isCount(state.dp) &&
     validOpenedPackSizes(state.openedPackSizes, state.openedCards) &&
@@ -79,7 +105,7 @@ function isEconomy(state: Record<string, unknown>): boolean {
     isCountRecord(state.collection, isCardCodeKey) &&
     (state.shopReturnScreen === null ||
       (typeof state.shopReturnScreen === "string" &&
-        screens.has(state.shopReturnScreen))) &&
+        STORY_SCREEN_SET.has(state.shopReturnScreen))) &&
     (state.shopSetId === null || typeof state.shopSetId === "string") &&
     (state.openedCards === null ||
       (Array.isArray(state.openedCards) &&
@@ -89,7 +115,7 @@ function isEconomy(state: Record<string, unknown>): boolean {
           return (
             isCount(opened.code) &&
             typeof opened.rarity === "string" &&
-            rarities.has(opened.rarity)
+            STORY_RARITY_SET.has(opened.rarity)
           );
         }))) &&
     (state.openingMode === null ||
@@ -109,8 +135,15 @@ function isEconomy(state: Record<string, unknown>): boolean {
    that record corrupt costs the player the save. */
 function isDeckLibrary(state: Record<string, unknown>): boolean {
   const decks = state.decks;
-  if (!Array.isArray(decks) || !decks.every(isStoryDeck)) return false;
-  if (new Set(decks.map((deck) => deck.id)).size !== decks.length) return false;
+  if (!Array.isArray(decks)) return false;
+  const ids = new Set<string>();
+  for (let i = 0; i < decks.length; i += 1) {
+    const item = decks[i];
+    if (!isStoryDeck(item)) return false;
+    const id = (item as { id: string }).id;
+    if (ids.has(id)) return false;
+    ids.add(id);
+  }
   return (
     state.defaultDeckId === null || typeof state.defaultDeckId === "string"
   );
@@ -143,7 +176,11 @@ export function isStoryDeck(value: unknown): boolean {
 }
 
 function isCardCodeList(value: unknown): boolean {
-  return Array.isArray(value) && value.every(isCount);
+  if (!Array.isArray(value)) return false;
+  for (let i = 0; i < value.length; i += 1) {
+    if (!isCount(value[i])) return false;
+  }
+  return true;
 }
 
 /* The stored verdict is a cache rather than an authority — the editor
@@ -170,24 +207,65 @@ function isCountRecord(
   value: unknown,
   isKey: (key: string) => boolean,
 ): boolean {
-  return (
-    typeof value === "object" &&
-    value !== null &&
-    !Array.isArray(value) &&
-    Object.entries(value).every(([key, count]) => isKey(key) && isCount(count))
-  );
+  if (typeof value !== "object" || value === null || Array.isArray(value))
+    return false;
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record);
+  for (let i = 0; i < keys.length; i += 1) {
+    const key = keys[i]!;
+    if (!isKey(key) || !isCount(record[key])) return false;
+  }
+  return true;
 }
 
-/** A card code, written the one way `Object.keys` gives it back. */
-function isCardCodeKey(key: string): boolean {
-  const code = Number(key);
-  return Number.isSafeInteger(code) && code >= 0 && String(code) === key;
+/** Zero-allocation check matching `Number.isSafeInteger(n) && n >= 0 && String(n) === key`. */
+export function isCardCodeKey(key: string): boolean {
+  const len = key.length;
+  if (len === 0 || len > 16) return false;
+  const first = key.charCodeAt(0);
+  if (first === 48) return len === 1;
+  if (first < 49 || first > 57) return false;
+  for (let i = 1; i < len; i += 1) {
+    const ch = key.charCodeAt(i);
+    if (ch < 48 || ch > 57) return false;
+  }
+  return len < 16 || key <= MAX_SAFE_INT_STRING;
 }
 
 /** A shop set id. Unknown ids are refused when a pack is opened rather than
     here: a data file that drops a set must not cost a player their save. */
 function isSetIdKey(key: string): boolean {
   return key.length > 0;
+}
+
+/** Additional constraints enforced by `isStoryState` beyond `isPersistableStoryState`.
+    Allows callers that already validated `isPersistableStoryState` to avoid re-scanning
+    `collection`, `boosters`, `decks`, and `openedCards`. */
+export function isStrictStoryStateDelta(
+  state: PersistedStoryState,
+  beatCount = PROLOGUE.beats.length,
+): state is StoryState {
+  if (
+    state.narrativeIndex >= beatCount ||
+    !STORY_ENCOUNTER_SET.has(state.encounterId)
+  )
+    return false;
+  const deckIds = new Set<string>();
+  for (let i = 0; i < state.decks.length; i += 1) {
+    const id = state.decks[i]!.id;
+    if (deckIds.has(id)) return false;
+    deckIds.add(id);
+  }
+  const locationIds = new Set<string>();
+  for (let i = 0; i < state.locations.length; i += 1) {
+    const id = state.locations[i]!.id;
+    if (!VALID_LOCATION_IDS.has(id) || locationIds.has(id)) return false;
+    locationIds.add(id);
+  }
+  for (let i = 0; i < REQUIRED_LOCATION_IDS.length; i += 1) {
+    if (!locationIds.has(REQUIRED_LOCATION_IDS[i]!)) return false;
+  }
+  return true;
 }
 
 /* Carried over unchanged from the browser-storage record this replaced: a save
@@ -199,29 +277,16 @@ export function isStoryState(
 ): value is StoryState {
   if (typeof value !== "object" || value === null) return false;
   const state = value as Record<string, unknown>;
-  const screens = new Set<string>(STORY_SCREENS);
-  const outcomes = new Set([null, "win", "loss", "abort", "failure"]);
-  /* Both handoff fields accept `undefined` as well as `null`: a save written
-     before the duel handoff existed carries neither key, and reading that as
-     corruption would cost a player progress this build can resume perfectly
-     well. `restoreStoryState` normalises them on the way back in. */
-  const encounters = new Set([
-    undefined,
-    null,
-    "old-arena",
-    "archive",
-    "hidden-gate",
-  ]);
   if (
     typeof state.screen !== "string" ||
-    !screens.has(state.screen) ||
+    !STORY_SCREEN_SET.has(state.screen) ||
     !(
       state.previousScreen === null ||
       (typeof state.previousScreen === "string" &&
-        screens.has(state.previousScreen))
+        STORY_SCREEN_SET.has(state.previousScreen))
     ) ||
     typeof state.savedScreen !== "string" ||
-    !screens.has(state.savedScreen) ||
+    !STORY_SCREEN_SET.has(state.savedScreen) ||
     typeof state.progressExists !== "boolean" ||
     !(
       state.visitedBeatIds === undefined ||
@@ -252,12 +317,12 @@ export function isStoryState(
       state.laterAcknowledgment === null ||
       typeof state.laterAcknowledgment === "string"
     ) ||
-    !outcomes.has(state.outcome as null | string) ||
+    !STORY_OUTCOME_SET.has(state.outcome) ||
     !(state.outcomeScene === null || typeof state.outcomeScene === "string") ||
     typeof state.rewardGranted !== "boolean" ||
     typeof state.rewardAcknowledged !== "boolean" ||
     typeof state.objective !== "string" ||
-    !encounters.has(state.encounterId as undefined | null | string) ||
+    !STORY_ENCOUNTER_SET.has(state.encounterId) ||
     !(
       state.pendingHandoffId === null ||
       state.pendingHandoffId === undefined ||
@@ -268,13 +333,6 @@ export function isStoryState(
     !isDeckLibrary(state)
   )
     return false;
-  const VALID_LOCATION_IDS = new Set([
-    "old-arena",
-    "archive",
-    "hidden-gate",
-    "card-shop",
-  ]);
-  const REQUIRED_LOCATION_IDS = ["old-arena", "archive", "hidden-gate"];
   const locationIds = new Set<string>();
   const validLocations = state.locations.every((location) => {
     if (typeof location !== "object" || location === null) return false;
@@ -284,7 +342,9 @@ export function isStoryState(
     return (
       VALID_LOCATION_IDS.has(item.id) &&
       typeof item.access === "string" &&
-      ["available", "locked", "hidden"].includes(item.access) &&
+      (item.access === "available" ||
+        item.access === "locked" ||
+        item.access === "hidden") &&
       typeof item.completed === "boolean"
     );
   });

@@ -1,6 +1,9 @@
 import type { StorageResult } from "../contracts/package.ts";
 import type { UserNamespace, UserRecord } from "../contracts/user-data.ts";
-import { validateUserRecordPayload } from "../schema/user-record-validation.ts";
+import {
+  utf8ByteLengthExceeds,
+  validateUserRecordPayloadSerialized,
+} from "../schema/user-record-validation.ts";
 
 export const USER_DATA_MAX_BYTES = 256 * 1024 * 1024;
 export const USER_NAMESPACES = [
@@ -12,11 +15,31 @@ export const USER_NAMESPACES = [
   "story-read-log",
 ] as const satisfies readonly UserNamespace[];
 
+const USER_NAMESPACE_SET = new Set<string>(USER_NAMESPACES);
+const hasOwnEnumerable = Object.prototype.propertyIsEnumerable;
+
 export interface UserDocument {
   readonly format: "ascencio-user-data-json";
   readonly schemaVersion: 1;
   readonly revision: number;
   readonly records: readonly UserRecord[];
+}
+
+export function userRecordIdentity(
+  namespace: UserNamespace,
+  key: string,
+): string {
+  // Valid keys forbid NUL and namespaces are ASCII identifiers, so NUL is a lossless separator.
+  return `${namespace}\0${key}`;
+}
+
+export function serializeUserRecordFromPayload(
+  namespace: UserNamespace,
+  key: string,
+  revision: number,
+  serializedPayload: string,
+): string {
+  return `{"namespace":${JSON.stringify(namespace)},"key":${JSON.stringify(key)},"revision":${revision},"payload":${serializedPayload}}`;
 }
 
 export function emptyUserDocument(): UserDocument {
@@ -29,10 +52,7 @@ export function emptyUserDocument(): UserDocument {
 }
 
 export function isUserNamespace(value: unknown): value is UserNamespace {
-  return (
-    typeof value === "string" &&
-    (USER_NAMESPACES as readonly string[]).includes(value)
-  );
+  return typeof value === "string" && USER_NAMESPACE_SET.has(value);
 }
 
 export function validUserKey(value: unknown): value is string {
@@ -63,33 +83,42 @@ export function payloadRevisionMatches(
 }
 
 export function parseUserDocument(source: string): StorageResult<UserDocument> {
-  if (new TextEncoder().encode(source).byteLength > USER_DATA_MAX_BYTES)
+  const parsed = parseUserDocumentWithCache(source);
+  return parsed.kind === "failed"
+    ? parsed
+    : { kind: "ok", value: parsed.value.document };
+}
+
+export function parseUserDocumentWithCache(source: string): StorageResult<{
+  readonly document: UserDocument;
+  readonly serializedRecords: Map<string, string>;
+}> {
+  if (utf8ByteLengthExceeds(source, USER_DATA_MAX_BYTES))
     return { kind: "failed", error: { code: "USER_DATA_TOO_LARGE" } };
   try {
     const value: unknown = JSON.parse(source);
     if (
       !object(value) ||
-      Object.keys(value).sort().join() !==
-        "format,records,revision,schemaVersion" ||
+      !hasExactKeys4(value, "format", "schemaVersion", "revision", "records") ||
       value.format !== "ascencio-user-data-json" ||
       value.schemaVersion !== 1 ||
       !safeRevision(value.revision) ||
       !Array.isArray(value.records)
     )
       return invalid();
-    const keys = new Set<string>();
-    for (const record of value.records) {
+    const serializedRecords = new Map<string, string>();
+    for (let i = 0; i < value.records.length; i += 1) {
+      const record: unknown = value.records[i];
       if (
         !object(record) ||
-        Object.keys(record).sort().join() !==
-          "key,namespace,payload,revision" ||
+        !hasExactKeys4(record, "namespace", "key", "revision", "payload") ||
         !isUserNamespace(record.namespace) ||
         !validUserKey(record.key) ||
         !safeRevision(record.revision) ||
         record.revision === 0
       )
         return invalid();
-      const payload = validateUserRecordPayload(
+      const payload = validateUserRecordPayloadSerialized(
         record.namespace,
         record.key,
         record.payload,
@@ -103,14 +132,48 @@ export function parseUserDocument(source: string): StorageResult<UserDocument> {
         )
       )
         return invalid();
-      const key = JSON.stringify([record.namespace, record.key]);
-      if (keys.has(key)) return invalid();
-      keys.add(key);
+      const identity = userRecordIdentity(record.namespace, record.key);
+      if (serializedRecords.has(identity)) return invalid();
+      serializedRecords.set(
+        identity,
+        serializeUserRecordFromPayload(
+          record.namespace,
+          record.key,
+          record.revision,
+          payload.value.serialized,
+        ),
+      );
     }
-    return { kind: "ok", value: value as unknown as UserDocument };
+    return {
+      kind: "ok",
+      value: {
+        document: value as unknown as UserDocument,
+        serializedRecords,
+      },
+    };
   } catch {
     return invalid();
   }
+}
+
+function hasExactKeys4(
+  value: Record<string, unknown>,
+  k1: string,
+  k2: string,
+  k3: string,
+  k4: string,
+): boolean {
+  let count = 0;
+  for (const key in value) {
+    if (Object.hasOwn(value, key)) count += 1;
+  }
+  return (
+    count === 4 &&
+    hasOwnEnumerable.call(value, k1) &&
+    hasOwnEnumerable.call(value, k2) &&
+    hasOwnEnumerable.call(value, k3) &&
+    hasOwnEnumerable.call(value, k4)
+  );
 }
 
 function object(value: unknown): value is Record<string, unknown> {

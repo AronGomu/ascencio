@@ -13,6 +13,7 @@ import {
   type StorySlotKey,
 } from "../../../src/story/saves/index.ts";
 import { UserDataRuntime } from "../../fixtures/legacy-user-data-runtime.ts";
+import { JsonUserDataStore } from "../../../src/storage/json/user-data-store.ts";
 import { storyBindingFixture } from "../../fixtures/story-release.ts";
 import { storyDeckFixture } from "../../fixtures/story-decks.ts";
 import { createUserDataFixture } from "../storage/sqlite-fixtures.ts";
@@ -499,5 +500,80 @@ describe("current envelope validation without migration", () => {
       kind: "ready",
       envelope: { state },
     });
+  });
+
+  it("single-pass validator rejects undefined optional keys, aliased containers, non-canonical keys, and non-JSON deck issues", () => {
+    const base = createInitialStoryState();
+    const shared: Record<string, number> = {};
+    const badStates: unknown[] = [
+      { ...base, visitedBeatIds: undefined },
+      { ...base, openedPackSizes: undefined },
+      { ...base, boosters: shared, collection: shared },
+      { ...base, collection: { "01": 1 } },
+      { ...base, collection: { "9007199254740992": 1 } },
+      {
+        ...base,
+        decks: [
+          {
+            ...storyDeckFixture("alpha"),
+            validation: {
+              status: "errors",
+              issues: [Number.NaN],
+              rulesetRevision: "v1",
+            },
+          },
+        ],
+      },
+      {
+        ...base,
+        decks: [
+          {
+            ...storyDeckFixture("alpha"),
+            illustrationCardCode: undefined,
+          },
+        ],
+      },
+    ];
+    for (const candidate of badStates) {
+      expect(
+        parseStoredStoryEnvelope("manual:1", envelope(candidate), {
+          clone: false,
+        }).kind,
+      ).toBe("corrupt");
+    }
+  });
+
+  it("uses projected reads/lists cleanly through JsonUserDataStore", async () => {
+    let source: string | null = null;
+    const store = new JsonUserDataStore({
+      read: async () => source,
+      write: async (next, expected) => {
+        if (source !== expected)
+          return { kind: "failed", error: { code: "STORAGE_CONFLICT" } };
+        source = next;
+        return { kind: "ok", value: undefined };
+      },
+    });
+    const readProjectedSpy = vi.spyOn(store, "readUserProjected");
+    const listProjectedSpy = vi.spyOn(store, "listUserProjected");
+    const saves = createSqliteStoryRepository(store);
+    const state = {
+      ...createInitialStoryState(),
+      dp: 750,
+      collection: { 89631139: 3, 46986414: 2 },
+    };
+    expect(
+      await saves.write("manual:1", state, null, storyBindingFixture()),
+    ).toEqual({ kind: "written", revision: 1 });
+    expect(readProjectedSpy).toHaveBeenCalled();
+    expect(await saves.list()).toMatchObject([
+      { slot: "manual:1", revision: 1 },
+    ]);
+    expect(listProjectedSpy).toHaveBeenCalled();
+    expect(await saves.read("manual:1")).toMatchObject({
+      kind: "ready",
+      envelope: { revision: 1, state },
+    });
+    await store.close();
   });
 });

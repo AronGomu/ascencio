@@ -7,6 +7,8 @@ import {
 // @vitest-environment node
 
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { createSqliteDeckRepository } from "../../../src/decks/sqlite-deck-repository.ts";
+import { JsonUserDataStore } from "../../../src/storage/json/user-data-store.ts";
 import {
   deckId,
   type DeckAutosaveRecord,
@@ -397,5 +399,110 @@ describe("removed favourite API", () => {
     expect("listFavourites" in repo).toBe(false);
     expect("setFavourite" in repo).toBe(false);
     await repo.close();
+  });
+});
+
+describe("projected deck listing, multiset history, and autosave batching", () => {
+  function jsonStoreFixture() {
+    let source: string | null = null;
+    const writes: string[] = [];
+    const store = new JsonUserDataStore({
+      read: async () => source,
+      write: async (next, expected) => {
+        if (source !== expected)
+          return { kind: "failed", error: { code: "STORAGE_CONFLICT" } };
+        source = next;
+        writes.push(next);
+        return { kind: "ok", value: undefined };
+      },
+    });
+    return { store, writes, repo: createSqliteDeckRepository(store) };
+  }
+
+  it("list() uses zero-history-clone projection, returns isolated decks, and load() validates multiset history", async () => {
+    const { store, repo } = jsonStoreFixture();
+    const listProjectedSpy = vi.spyOn(store, "listUserProjected");
+    const listRawSpy = vi.spyOn(store, "listUser");
+    const draft = createBlankDeck("Multiset", catalog, PROTOTYPE_RULESET, {
+      id: "multiset",
+      now: new Date("2026-01-01T00:00:00.000Z"),
+    });
+    const created = await repo.create(draft, emptyDeckHistory());
+    const validHistory = pushDeckUpdate(created.history, {
+      id: "add-dups",
+      deckId: created.deck.id,
+      before: created.deck,
+      after: { main: [89631139, 89631139, 46986414], extra: [], side: [] },
+      reason: "add",
+    });
+    // Reordered multiset with identical multiplicities succeeds.
+    await repo.save(
+      1,
+      { ...created.deck, main: [46986414, 89631139, 89631139] },
+      validHistory,
+    );
+    // Different multiplicities for the same distinct card codes must still fail.
+    await expect(
+      repo.save(
+        2,
+        { ...created.deck, main: [46986414, 46986414, 89631139] },
+        validHistory,
+      ),
+    ).rejects.toThrow("Stored deck history is inconsistent");
+
+    const listed = await repo.list();
+    expect(listProjectedSpy).toHaveBeenCalledWith(
+      "decks",
+      expect.any(Function),
+    );
+    expect(listRawSpy).not.toHaveBeenCalled();
+    expect(listed).toHaveLength(1);
+    expect(listed[0]!.main).toEqual([46986414, 89631139, 89631139]);
+    expect(Object.isFrozen(listed[0]!.main)).toBe(true);
+    const loaded = await repo.load(created.deck.id);
+    expect(loaded?.history.undo).toHaveLength(1);
+    await store.close();
+  });
+
+  it("coalesces synchronous appendAutosave + save into one commit while isolating autosave errors", async () => {
+    const { store, writes, repo } = jsonStoreFixture();
+    const draft = createBlankDeck("Batched", catalog, PROTOTYPE_RULESET, {
+      id: "batched",
+      now: new Date("2026-01-01T00:00:00.000Z"),
+    });
+    const created = await repo.create(draft, emptyDeckHistory());
+    writes.length = 0;
+
+    const autoPromise = repo.appendAutosave(
+      autosave("batched-auto-1", "2026-01-02T00:00:00.000Z"),
+    );
+    const savePromise = repo.save(
+      1,
+      { ...created.deck, name: "Batched v2" },
+      created.history,
+    );
+    const [, saved] = await Promise.all([autoPromise, savePromise]);
+    expect(saved.deck.revision).toBe(2);
+    expect(writes).toHaveLength(1);
+    expect((await repo.listAutosaves()).map((entry) => entry.id)).toEqual([
+      "batched-auto-1",
+    ]);
+
+    // Duplicate autosave id fails ONLY appendAutosave while save() still commits cleanly.
+    writes.length = 0;
+    const duplicateAuto = repo.appendAutosave(
+      autosave("batched-auto-1", "2026-01-03T00:00:00.000Z"),
+    );
+    const nextSave = repo.save(
+      2,
+      { ...saved.deck, name: "Batched v3" },
+      saved.history,
+    );
+    await expect(duplicateAuto).rejects.toBeInstanceOf(DeckStorageError);
+    const saved3 = await nextSave;
+    expect(saved3.deck.revision).toBe(3);
+    expect(saved3.deck.name).toBe("Batched v3");
+    expect(writes).toHaveLength(1);
+    await store.close();
   });
 });

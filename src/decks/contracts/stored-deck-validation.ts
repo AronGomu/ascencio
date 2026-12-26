@@ -23,34 +23,92 @@ const ISSUE_CODES = new Set([
   "import-review",
 ]);
 
+const STORED_DECK_KEYS = ["deck", "history"] as const;
+const DECK_RECORD_KEYS = [
+  "schemaVersion",
+  "id",
+  "revision",
+  "name",
+  "createdAt",
+  "updatedAt",
+  "validation",
+  "importedNeedsReview",
+  "illustrationCardCode",
+  "main",
+  "extra",
+  "side",
+] as const;
+const DECK_HISTORY_KEYS = ["undo", "redo", "nextSequence"] as const;
+const DECK_UPDATE_KEYS = [
+  "id",
+  "deckId",
+  "sequence",
+  "createdAt",
+  "before",
+  "after",
+  "beforeImportedNeedsReview",
+  "afterImportedNeedsReview",
+  "beforeIllustrationCardCode",
+  "afterIllustrationCardCode",
+  "reason",
+] as const;
+const VALIDATION_KEYS = ["status", "issues", "rulesetRevision"] as const;
+const AUTOSAVE_REQUIRED_KEYS = [
+  "id",
+  "deckId",
+  "deckName",
+  "createdAt",
+  "main",
+  "extra",
+  "side",
+] as const;
+const AUTOSAVE_WITH_ILLUSTRATION_KEYS = [
+  ...AUTOSAVE_REQUIRED_KEYS,
+  "illustrationCardCode",
+] as const;
+const UPDATE_REASONS = new Set([
+  "add",
+  "remove",
+  "move",
+  "import",
+  "restore",
+  "sort",
+  "illustration",
+]);
+const VALIDATION_STATUSES = new Set(["valid", "warnings", "errors"]);
+const ISSUE_ALLOWED_KEYS = new Set([
+  "id",
+  "severity",
+  "code",
+  "message",
+  "zone",
+  "cardCode",
+]);
+const ISSUE_ZONES = new Set(["main", "extra", "side"]);
+
 export function isStoredDeck(value: unknown): value is StoredDeck {
   return (
-    exact(value, ["deck", "history"]) &&
+    exact(value, STORED_DECK_KEYS) &&
     isDeckRecord(value.deck) &&
     isDeckHistory(value.history)
   );
+}
+
+/** Validates only the active deck inside a `{ deck, history }` envelope (for listing). */
+export function isStoredDeckWithValidDeck(
+  value: unknown,
+): value is { readonly deck: DeckRecord; readonly history: unknown } {
+  return exact(value, STORED_DECK_KEYS) && isDeckRecord(value.deck);
 }
 
 export function isDeckAutosaveRecord(
   value: unknown,
 ): value is DeckAutosaveRecord {
   if (!record(value)) return false;
-  const keys = Object.keys(value).sort().join("\n");
-  const required = [
-    "id",
-    "deckId",
-    "deckName",
-    "createdAt",
-    "main",
-    "extra",
-    "side",
-  ];
-  const withIllustration = [...required, "illustrationCardCode"];
-  if (
-    keys !== required.sort().join("\n") &&
-    keys !== withIllustration.sort().join("\n")
-  )
-    return false;
+  const expected = Object.hasOwn(value, "illustrationCardCode")
+    ? AUTOSAVE_WITH_ILLUSTRATION_KEYS
+    : AUTOSAVE_REQUIRED_KEYS;
+  if (!exactRecordChecked(value, expected)) return false;
   return (
     nonempty(value.id) &&
     nonempty(value.deckId) &&
@@ -63,24 +121,8 @@ export function isDeckAutosaveRecord(
   );
 }
 
-function isDeckRecord(value: unknown): value is DeckRecord {
-  if (
-    !exact(value, [
-      "schemaVersion",
-      "id",
-      "revision",
-      "name",
-      "createdAt",
-      "updatedAt",
-      "validation",
-      "importedNeedsReview",
-      "illustrationCardCode",
-      "main",
-      "extra",
-      "side",
-    ])
-  )
-    return false;
+export function isDeckRecord(value: unknown): value is DeckRecord {
+  if (!exact(value, DECK_RECORD_KEYS)) return false;
   return (
     value.schemaVersion === 1 &&
     nonempty(value.id) &&
@@ -97,33 +139,18 @@ function isDeckRecord(value: unknown): value is DeckRecord {
 }
 
 function isDeckHistory(value: unknown): value is DeckHistory {
-  if (!exact(value, ["undo", "redo", "nextSequence"])) return false;
-  return (
-    dense(value.undo) &&
-    dense(value.redo) &&
-    value.undo.every(update) &&
-    value.redo.every(update) &&
-    count(value.nextSequence)
-  );
+  if (!exact(value, DECK_HISTORY_KEYS)) return false;
+  if (!dense(value.undo) || !dense(value.redo) || !count(value.nextSequence))
+    return false;
+  for (let i = 0; i < value.undo.length; i += 1)
+    if (!update(value.undo[i])) return false;
+  for (let i = 0; i < value.redo.length; i += 1)
+    if (!update(value.redo[i])) return false;
+  return true;
 }
 
 function update(value: unknown): boolean {
-  if (
-    !exact(value, [
-      "id",
-      "deckId",
-      "sequence",
-      "createdAt",
-      "before",
-      "after",
-      "beforeImportedNeedsReview",
-      "afterImportedNeedsReview",
-      "beforeIllustrationCardCode",
-      "afterIllustrationCardCode",
-      "reason",
-    ])
-  )
-    return false;
+  if (!exact(value, DECK_UPDATE_KEYS)) return false;
   return (
     nonempty(value.id) &&
     nonempty(value.deckId) &&
@@ -135,54 +162,66 @@ function update(value: unknown): boolean {
     typeof value.afterImportedNeedsReview === "boolean" &&
     nullableCardCode(value.beforeIllustrationCardCode) &&
     nullableCardCode(value.afterIllustrationCardCode) &&
-    [
-      "add",
-      "remove",
-      "move",
-      "import",
-      "restore",
-      "sort",
-      "illustration",
-    ].includes(String(value.reason))
+    typeof value.reason === "string" &&
+    UPDATE_REASONS.has(value.reason)
   );
 }
 
 function validation(value: unknown): boolean {
-  if (!exact(value, ["status", "issues", "rulesetRevision"])) return false;
-  return (
-    ["valid", "warnings", "errors"].includes(String(value.status)) &&
-    dense(value.issues) &&
-    value.issues.every((issue) => {
-      if (!record(issue)) return false;
-      const required = ["id", "severity", "code", "message"];
-      const allowed = new Set([...required, "zone", "cardCode"]);
-      if (
-        required.some((key) => !Object.hasOwn(issue, key)) ||
-        Object.keys(issue).some((key) => !allowed.has(key))
-      )
+  if (!exact(value, VALIDATION_KEYS)) return false;
+  if (
+    typeof value.status !== "string" ||
+    !VALIDATION_STATUSES.has(value.status) ||
+    !dense(value.issues) ||
+    typeof value.rulesetRevision !== "string"
+  )
+    return false;
+  for (let i = 0; i < value.issues.length; i += 1) {
+    const issue = value.issues[i];
+    if (!record(issue)) return false;
+    if (
+      !Object.hasOwn(issue, "id") ||
+      !Object.hasOwn(issue, "severity") ||
+      !Object.hasOwn(issue, "code") ||
+      !Object.hasOwn(issue, "message")
+    )
+      return false;
+    for (const key in issue) {
+      if (Object.hasOwn(issue, key) && !ISSUE_ALLOWED_KEYS.has(key))
         return false;
-      return (
-        nonempty(issue.id) &&
-        ["warning", "error"].includes(String(issue.severity)) &&
-        typeof issue.code === "string" &&
-        ISSUE_CODES.has(issue.code) &&
-        typeof issue.message === "string" &&
-        (issue.zone === undefined ||
-          ["main", "extra", "side"].includes(String(issue.zone))) &&
-        (issue.cardCode === undefined || positive(issue.cardCode))
-      );
-    }) &&
-    typeof value.rulesetRevision === "string"
-  );
+    }
+    if (
+      !nonempty(issue.id) ||
+      (issue.severity !== "warning" && issue.severity !== "error") ||
+      typeof issue.code !== "string" ||
+      !ISSUE_CODES.has(issue.code) ||
+      typeof issue.message !== "string" ||
+      (issue.zone !== undefined &&
+        (typeof issue.zone !== "string" || !ISSUE_ZONES.has(issue.zone))) ||
+      (issue.cardCode !== undefined && !positive(issue.cardCode))
+    )
+      return false;
+  }
+  return true;
 }
 
 function cardLists(value: unknown): value is DeckCardLists {
   return (
     record(value) &&
-    [value.main, value.extra, value.side].every(
-      (cards) => dense(cards) && cards.every(positive),
-    )
+    positiveCardArray(value.main) &&
+    positiveCardArray(value.extra) &&
+    positiveCardArray(value.side)
   );
+}
+function positiveCardArray(value: unknown): value is number[] {
+  if (!Array.isArray(value)) return false;
+  for (let index = 0; index < value.length; index += 1) {
+    if (!Object.hasOwn(value, index)) return false;
+    const item = value[index];
+    if (typeof item !== "number" || !Number.isSafeInteger(item) || item <= 0)
+      return false;
+  }
+  return true;
 }
 function nullableCardCode(value: unknown): boolean {
   return value === null || positive(value);
@@ -210,15 +249,25 @@ function record(value: unknown): value is Record<string, unknown> {
   const prototype = Object.getPrototypeOf(value);
   return prototype === Object.prototype || prototype === null;
 }
+const hasOwnEnumerable = Object.prototype.propertyIsEnumerable;
+function exactRecordChecked<K extends string>(
+  value: Record<string, unknown>,
+  keys: readonly K[],
+): value is Record<K, unknown> {
+  let ownCount = 0;
+  for (const key in value) {
+    if (Object.hasOwn(value, key)) ownCount += 1;
+  }
+  if (ownCount !== keys.length) return false;
+  for (let i = 0; i < keys.length; i += 1) {
+    if (!hasOwnEnumerable.call(value, keys[i]!)) return false;
+  }
+  return true;
+}
 function exact<K extends string>(
   value: unknown,
   keys: readonly K[],
 ): value is Record<K, unknown> {
   if (!record(value)) return false;
-  const actual = Object.keys(value).sort();
-  const expected = [...keys].sort();
-  return (
-    actual.length === expected.length &&
-    actual.every((key, index) => key === expected[index])
-  );
+  return exactRecordChecked(value, keys);
 }

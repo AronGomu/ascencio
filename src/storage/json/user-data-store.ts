@@ -8,22 +8,31 @@ import type {
   UserNamespace,
   UserRecord,
 } from "../contracts/user-data.ts";
-import { validateUserRecordPayload } from "../schema/user-record-validation.ts";
+import {
+  utf8ByteLengthExceeds,
+  validateUserRecordPayloadSerialized,
+} from "../schema/user-record-validation.ts";
 import {
   emptyUserDocument,
   isUserNamespace,
-  parseUserDocument,
+  parseUserDocumentWithCache,
   payloadRevisionMatches,
   safeRevision,
+  serializeUserRecordFromPayload,
   USER_DATA_MAX_BYTES,
   USER_NAMESPACES,
+  userRecordIdentity,
   validUserKey,
   type UserDocument,
 } from "./user-document.ts";
 
 export interface UserJsonBackend {
   read(): Promise<string | null>;
-  write(source: string, expected: string | null): Promise<StorageResult<void>>;
+  write(
+    source: string,
+    expected: string | null,
+    expectedRevision?: number,
+  ): Promise<StorageResult<void>>;
   close?(): Promise<void>;
 }
 
@@ -39,11 +48,20 @@ export class JsonUserDataStore implements UserDataStore {
   }> | null = null;
   readonly #records = new Map<string, UserRecord>();
   readonly #namespaces = new Map<UserNamespace, readonly UserRecord[]>();
+  #serializedRecords = new Map<string, string>();
   #persistedRevision = 0;
-  #pending: { source: string; expected: string | null } | null = null;
+  #pending: {
+    source: string;
+    expected: string | null;
+    expectedRevision: number;
+  } | null = null;
   #tail: Promise<void> = Promise.resolve();
-  #backup: { token: string; revision: number; document: UserDocument } | null =
-    null;
+  #backup: {
+    token: string;
+    revision: number;
+    document: UserDocument;
+    serializedRecords: Map<string, string>;
+  } | null = null;
 
   constructor(backend: UserJsonBackend) {
     this.#backend = backend;
@@ -76,7 +94,11 @@ export class JsonUserDataStore implements UserDataStore {
   async #flush(): Promise<StorageResult<void>> {
     if (!this.#pending) return ok(undefined);
     const pending = this.#pending;
-    const result = await this.#backend.write(pending.source, pending.expected);
+    const result = await this.#backend.write(
+      pending.source,
+      pending.expected,
+      pending.expectedRevision,
+    );
     if (result.kind === "ok") {
       this.#pending = null;
       this.#persistedRevision =
@@ -99,7 +121,26 @@ export class JsonUserDataStore implements UserDataStore {
         ? state
         : ok(
             structuredClone(
-              this.#records.get(JSON.stringify([namespace, key])) ?? null,
+              this.#records.get(userRecordIdentity(namespace, key)) ?? null,
+            ),
+          );
+    });
+  }
+
+  readUserProjected<T>(
+    namespace: UserNamespace,
+    key: string,
+    project: (record: UserRecord | null) => T,
+  ): Promise<StorageResult<T>> {
+    return this.#run(async () => {
+      if (!isUserNamespace(namespace) || !validUserKey(key))
+        return fail("USER_DATA_INVALID");
+      const state = await this.#read();
+      return state.kind === "failed"
+        ? state
+        : ok(
+            project(
+              this.#records.get(userRecordIdentity(namespace, key)) ?? null,
             ),
           );
     });
@@ -114,6 +155,23 @@ export class JsonUserDataStore implements UserDataStore {
       return state.kind === "failed"
         ? state
         : ok(structuredClone(this.#namespaces.get(namespace) ?? []));
+    });
+  }
+
+  listUserProjected<T>(
+    namespace: UserNamespace,
+    project: (record: UserRecord) => T,
+  ): Promise<StorageResult<readonly T[]>> {
+    return this.#run(async () => {
+      if (!isUserNamespace(namespace)) return fail("USER_DATA_INVALID");
+      const state = await this.#read();
+      if (state.kind === "failed") return state;
+      const rows = this.#namespaces.get(namespace) ?? [];
+      const projected: T[] = new Array(rows.length);
+      for (let i = 0; i < rows.length; i += 1) {
+        projected[i] = project(rows[i]!);
+      }
+      return ok(projected);
     });
   }
 
@@ -134,12 +192,8 @@ export class JsonUserDataStore implements UserDataStore {
       const state = await this.#read();
       if (state.kind === "failed") return state;
       if (captured.length === 0) return ok([]);
-      const records = new Map(
-        state.value.document.records.map((row) => [
-          JSON.stringify([row.namespace, row.key]),
-          row,
-        ]),
-      );
+      const records = new Map(this.#records);
+      const serializedDelta = new Map<string, string | null>();
       const changed: UserRecord[] = [];
       const seen = new Set<string>();
       for (const mutation of captured) {
@@ -149,7 +203,7 @@ export class JsonUserDataStore implements UserDataStore {
           !validUserKey(mutation.key)
         )
           return fail("USER_DATA_INVALID");
-        const identity = JSON.stringify([mutation.namespace, mutation.key]);
+        const identity = userRecordIdentity(mutation.namespace, mutation.key);
         if (seen.has(identity)) return fail("USER_DATA_INVALID");
         seen.add(identity);
         const previous = records.get(identity);
@@ -164,10 +218,11 @@ export class JsonUserDataStore implements UserDataStore {
         if (mutation.kind === "delete") {
           if (!previous) return fail("STORAGE_CONFLICT");
           records.delete(identity);
+          serializedDelta.set(identity, null);
         } else if (mutation.kind === "put") {
           const revision = (previous?.revision ?? 0) + 1;
           if (!safeRevision(revision)) return fail("USER_DATA_INVALID");
-          const validated = validateUserRecordPayload(
+          const validated = validateUserRecordPayloadSerialized(
             mutation.namespace,
             mutation.key,
             mutation.payload,
@@ -181,14 +236,22 @@ export class JsonUserDataStore implements UserDataStore {
             )
           )
             return fail("USER_DATA_INVALID");
-          const record = {
+          const serializedRecord = serializeUserRecordFromPayload(
+            mutation.namespace,
+            mutation.key,
+            revision,
+            validated.value.serialized,
+          );
+          // Parse only the mutated record to preserve JSON normalization and isolate store state.
+          const storedRecord = JSON.parse(serializedRecord) as UserRecord;
+          records.set(identity, storedRecord);
+          serializedDelta.set(identity, serializedRecord);
+          changed.push({
             namespace: mutation.namespace,
             key: mutation.key,
             revision,
             payload: mutation.payload,
-          };
-          records.set(identity, record);
-          changed.push(record);
+          });
         } else return fail("USER_DATA_INVALID");
       }
       const revision = state.value.document.revision + 1;
@@ -196,6 +259,9 @@ export class JsonUserDataStore implements UserDataStore {
       const committed = await this.#commit(
         { ...state.value.document, revision, records: [...records.values()] },
         state.value.source,
+        state.value.document.revision,
+        serializedDelta,
+        true,
       );
       return committed.kind === "failed" ? committed : ok(changed);
     });
@@ -204,13 +270,13 @@ export class JsonUserDataStore implements UserDataStore {
   exportUserData(): Promise<StorageResult<Blob>> {
     return this.#run(async () => {
       const state = await this.#read();
-      return state.kind === "failed"
-        ? state
-        : ok(
-            new File([JSON.stringify(state.value.document)], "user-data.json", {
-              type: "application/json",
-            }),
-          );
+      if (state.kind === "failed") return state;
+      const source = this.#assembleSource(state.value.document);
+      return ok(
+        new File([source], "user-data.json", {
+          type: "application/json",
+        }),
+      );
     });
   }
 
@@ -225,19 +291,21 @@ export class JsonUserDataStore implements UserDataStore {
       } catch {
         return fail("USER_DATA_INVALID");
       }
-      const parsed = parseUserDocument(source);
+      const parsed = parseUserDocumentWithCache(source);
       if (parsed.kind === "failed") return parsed;
       const live = await this.#read();
       if (live.kind === "failed") return live;
       const counts = Object.fromEntries(
         USER_NAMESPACES.map((namespace) => [namespace, 0]),
       ) as Record<UserNamespace, number>;
-      for (const record of parsed.value.records) counts[record.namespace] += 1;
+      for (const record of parsed.value.document.records)
+        counts[record.namespace] += 1;
       const token = crypto.randomUUID();
       this.#backup = {
         token,
         revision: live.value.document.revision,
-        document: parsed.value,
+        document: parsed.value.document,
+        serializedRecords: parsed.value.serializedRecords,
       };
       return ok({
         token,
@@ -269,10 +337,11 @@ export class JsonUserDataStore implements UserDataStore {
         return fail("STORAGE_CONFLICT");
       const revision = expectedRevision + 1;
       if (!safeRevision(revision)) return fail("USER_DATA_INVALID");
-      const result = await this.#commit(
+      const result = await this.#commitRestore(
         { ...staged.document, revision },
+        staged.serializedRecords,
         live.value.source,
-        false,
+        live.value.document.revision,
       );
       return result.kind === "failed" ? result : ok({ revision });
     }, true);
@@ -301,10 +370,13 @@ export class JsonUserDataStore implements UserDataStore {
     this.#namespaces.clear();
     const namespaces = new Map<UserNamespace, UserRecord[]>();
     for (const row of document.records) {
-      this.#records.set(JSON.stringify([row.namespace, row.key]), row);
-      const records = namespaces.get(row.namespace) ?? [];
+      this.#records.set(userRecordIdentity(row.namespace, row.key), row);
+      let records = namespaces.get(row.namespace);
+      if (records === undefined) {
+        records = [];
+        namespaces.set(row.namespace, records);
+      }
       records.push(row);
-      namespaces.set(row.namespace, records);
     }
     for (const [namespace, rows] of namespaces)
       this.#namespaces.set(
@@ -318,37 +390,91 @@ export class JsonUserDataStore implements UserDataStore {
   > {
     if (this.#state !== null) return this.#state;
     const source = await this.#backend.read();
-    const parsed =
-      source === null ? ok(emptyUserDocument()) : parseUserDocument(source);
-    this.#state =
-      parsed.kind === "failed"
-        ? parsed
-        : ok({ source, document: parsed.value });
-    if (parsed.kind === "ok") {
-      this.#persistedRevision = parsed.value.revision;
-      this.#index(parsed.value);
+    if (source === null) {
+      const document = emptyUserDocument();
+      this.#state = ok({ source: null, document });
+      this.#serializedRecords = new Map();
+      this.#persistedRevision = 0;
+      this.#index(document);
+      return this.#state;
     }
+    const parsed = parseUserDocumentWithCache(source);
+    if (parsed.kind === "failed") {
+      this.#state = parsed;
+      return this.#state;
+    }
+    this.#state = ok({ source, document: parsed.value.document });
+    this.#serializedRecords = parsed.value.serializedRecords;
+    this.#persistedRevision = parsed.value.document.revision;
+    this.#index(parsed.value.document);
     return this.#state;
+  }
+
+  #assembleSource(
+    document: UserDocument,
+    delta?: ReadonlyMap<string, string | null>,
+    overrideCache?: ReadonlyMap<string, string>,
+  ): string {
+    const cache = overrideCache ?? this.#serializedRecords;
+    const parts: string[] = new Array(document.records.length);
+    for (let i = 0; i < document.records.length; i += 1) {
+      const row = document.records[i]!;
+      const identity = userRecordIdentity(row.namespace, row.key);
+      const updated = delta?.get(identity);
+      if (typeof updated === "string") {
+        parts[i] = updated;
+        continue;
+      }
+      let cached = cache.get(identity);
+      if (cached === undefined) {
+        cached = JSON.stringify(row);
+        if (overrideCache === undefined)
+          this.#serializedRecords.set(identity, cached);
+      }
+      parts[i] = cached;
+    }
+    return `{"format":"ascencio-user-data-json","schemaVersion":1,"revision":${document.revision},"records":[${parts.join(",")}]}`;
   }
 
   async #commit(
     document: UserDocument,
     expected: string | null,
-    publishBeforeAcknowledgement = true,
+    expectedRevision: number,
+    serializedDelta: ReadonlyMap<string, string | null>,
+    publishBeforeAcknowledgement: true,
   ): Promise<StorageResult<void>> {
-    const source = JSON.stringify(document);
-    const validated = parseUserDocument(source);
-    if (validated.kind === "failed") return validated;
-    if (publishBeforeAcknowledgement) {
-      this.#state = ok({ source, document: validated.value });
-      this.#index(validated.value);
-      this.#pending = { source, expected };
-      return this.#flush();
+    void publishBeforeAcknowledgement;
+    const source = this.#assembleSource(document, serializedDelta);
+    if (utf8ByteLengthExceeds(source, USER_DATA_MAX_BYTES))
+      return fail("USER_DATA_TOO_LARGE");
+    for (const [identity, serialized] of serializedDelta) {
+      if (serialized === null) this.#serializedRecords.delete(identity);
+      else this.#serializedRecords.set(identity, serialized);
     }
-    const result = await this.#backend.write(source, expected);
+    this.#state = ok({ source, document });
+    this.#index(document);
+    this.#pending = { source, expected, expectedRevision };
+    return this.#flush();
+  }
+
+  async #commitRestore(
+    document: UserDocument,
+    serializedRecords: Map<string, string>,
+    expected: string | null,
+    expectedRevision: number,
+  ): Promise<StorageResult<void>> {
+    const source = this.#assembleSource(document, undefined, serializedRecords);
+    if (utf8ByteLengthExceeds(source, USER_DATA_MAX_BYTES))
+      return fail("USER_DATA_TOO_LARGE");
+    const result = await this.#backend.write(
+      source,
+      expected,
+      expectedRevision,
+    );
     if (result.kind === "ok") {
-      this.#state = ok({ source, document: validated.value });
-      this.#index(validated.value);
+      this.#serializedRecords = serializedRecords;
+      this.#state = ok({ source, document });
+      this.#index(document);
       this.#persistedRevision = document.revision;
     }
     return result;

@@ -5,18 +5,21 @@ import type {
   UserRecord,
   ContentComposition,
 } from "../../storage/index.ts";
-import { isStoryState } from "./story-save-contracts.ts";
-import { isStorySlotKey, storyChapterLabel } from "./story-save-contracts.ts";
+import {
+  isStorySlotKey,
+  isStrictStoryStateDelta,
+  storyChapterLabel,
+} from "./story-save-contracts.ts";
 import type {
   GenerationSaveRepository,
   StoryBinding,
   StorySaveEnvelope,
   StorySaveReadResult,
+  StorySaveSummary,
   StorySaveWriteResult,
   StorySlotKey,
 } from "./generation-contracts.ts";
 import { parseStoredStoryEnvelope } from "./stored-story-envelope.ts";
-import type { PersistedStoryEnvelope } from "./persisted-story-contracts.ts";
 
 export function createSqliteStoryRepository(
   store: UserDataStore,
@@ -91,29 +94,30 @@ export function createSqliteStoryRepository(
     },
 
     async list() {
-      const result = await store.listUser("story");
-      if (result.kind === "failed") throw storageError(result.error);
+      let summaries: StorySaveSummary[];
+      if (store.listUserProjected) {
+        const result = await store.listUserProjected("story", (record) => {
+          if (!isStorySlotKey(record.key)) return null;
+          return summarizeRecord(record.key, record);
+        });
+        if (result.kind === "failed") throw storageError(result.error);
+        summaries = result.value.filter(
+          (entry): entry is StorySaveSummary => entry !== null,
+        );
+      } else {
+        const result = await store.listUser("story");
+        if (result.kind === "failed") throw storageError(result.error);
+        summaries = result.value.flatMap((record) => {
+          if (!isStorySlotKey(record.key)) return [];
+          const summary = summarizeRecord(record.key, record);
+          return summary === null ? [] : [summary];
+        });
+      }
       return Object.freeze(
-        result.value
-          .flatMap((record) => {
-            if (!isStorySlotKey(record.key)) return [];
-            const parsed = readRecord(record.key, record);
-            return parsed.kind === "ready"
-              ? [
-                  {
-                    slot: parsed.envelope.slot,
-                    revision: parsed.envelope.revision,
-                    savedAt: parsed.envelope.savedAt,
-                    chapterLabel: storyChapterLabel(parsed.envelope.state),
-                  },
-                ]
-              : [];
-          })
-          .sort(
-            (left, right) =>
-              right.savedAt - left.savedAt ||
-              left.slot.localeCompare(right.slot),
-          ),
+        summaries.sort(
+          (left, right) =>
+            right.savedAt - left.savedAt || left.slot.localeCompare(right.slot),
+        ),
       );
     },
 
@@ -150,6 +154,42 @@ export function createSqliteStoryRepository(
   };
 }
 
+async function readExistingSlotStatus(
+  store: UserDataStore,
+  slot: StorySlotKey,
+): Promise<
+  | {
+      readonly kind: "ok";
+      readonly exists: boolean;
+      readonly revision: number;
+      readonly valid: boolean;
+    }
+  | { readonly kind: "failed"; readonly error: StorageFailure }
+> {
+  if (store.readUserProjected) {
+    const projected = await store.readUserProjected("story", slot, (record) => {
+      if (record === null) return { exists: false, revision: 0, valid: true };
+      return {
+        exists: true,
+        revision: record.revision,
+        valid: isValidPersistedEnvelope(slot, record),
+      };
+    });
+    if (projected.kind === "failed") return projected;
+    return { kind: "ok", ...projected.value };
+  }
+  const current = await store.readUser("story", slot);
+  if (current.kind === "failed") return current;
+  if (current.value === null)
+    return { kind: "ok", exists: false, revision: 0, valid: true };
+  return {
+    kind: "ok",
+    exists: true,
+    revision: current.value.revision,
+    valid: isValidPersistedEnvelope(slot, current.value),
+  };
+}
+
 async function writeSnapshot(
   store: UserDataStore,
   slot: StorySlotKey,
@@ -166,17 +206,13 @@ async function writeSnapshot(
   )
     return { kind: "failed", reason: "unknown" };
   for (let attempt = 0; attempt < 2; attempt += 1) {
-    const current = await store.readUser("story", slot);
+    const current = await readExistingSlotStatus(store, slot);
     if (current.kind === "failed") return writeFailure(current.error);
-    const currentRevision = current.value?.revision ?? 0;
-    if (
-      current.value !== null &&
-      persistedEnvelope(slot, current.value) === null
-    )
+    if (current.exists && !current.valid)
       return { kind: "failed", reason: "unknown" };
-    if (expectedRevision !== null && expectedRevision !== currentRevision)
-      return { kind: "stale", currentRevision };
-    const revision = currentRevision + 1;
+    if (expectedRevision !== null && expectedRevision !== current.revision)
+      return { kind: "stale", currentRevision: current.revision };
+    const revision = current.revision + 1;
     const envelope: StorySaveEnvelope = {
       schemaVersion: 6,
       slot,
@@ -185,9 +221,10 @@ async function writeSnapshot(
       state,
       story,
     };
+    const parsed = parseStoredStoryEnvelope(slot, envelope, { clone: false });
     if (
-      parseStoredStoryEnvelope(slot, envelope).kind !== "ready" ||
-      !isStoryState(state, Number.MAX_SAFE_INTEGER)
+      parsed.kind !== "ready" ||
+      !isStrictStoryStateDelta(parsed.envelope.state, Number.MAX_SAFE_INTEGER)
     )
       return { kind: "failed", reason: "unknown" };
     const result = await store.writeUser([
@@ -195,7 +232,7 @@ async function writeSnapshot(
         kind: "put",
         namespace: "story",
         key: slot,
-        expectedRevision: current.value?.revision ?? null,
+        expectedRevision: current.exists ? current.revision : null,
         payload: envelope,
       },
     ]);
@@ -203,11 +240,11 @@ async function writeSnapshot(
     if (result.error.code !== "STORAGE_CONFLICT")
       return writeFailure(result.error);
     if (expectedRevision !== null) {
-      const latest = await store.readUser("story", slot);
+      const latest = await readExistingSlotStatus(store, slot);
       return latest.kind === "ok"
         ? {
             kind: "stale",
-            currentRevision: latest.value?.revision ?? 0,
+            currentRevision: latest.revision,
           }
         : writeFailure(latest.error);
     }
@@ -228,34 +265,51 @@ function readRecord(
       slot,
       reason: "Saved story revision does not match storage revision",
     };
-  return strictEnvelope(parsed) ?? { kind: "incompatible", slot, found: 6 };
+  const value = parsed.envelope;
+  if (!isStrictStoryStateDelta(value.state, Number.MAX_SAFE_INTEGER))
+    return { kind: "incompatible", slot, found: 6 };
+  return {
+    kind: "ready",
+    envelope: {
+      schemaVersion: 6,
+      slot: value.slot,
+      revision: value.revision,
+      savedAt: value.savedAt,
+      state: value.state,
+      story: value.story,
+    },
+  };
 }
 
-function persistedEnvelope(
+function summarizeRecord(
   slot: StorySlotKey,
   record: UserRecord,
-): PersistedStoryEnvelope | null {
-  const parsed = parseStoredStoryEnvelope(slot, record.payload);
-  return parsed.kind === "ready" && parsed.envelope.revision === record.revision
-    ? parsed.envelope
-    : null;
+): StorySaveSummary | null {
+  const parsed = parseStoredStoryEnvelope(slot, record.payload, {
+    clone: false,
+  });
+  if (parsed.kind !== "ready" || parsed.envelope.revision !== record.revision)
+    return null;
+  if (!isStrictStoryStateDelta(parsed.envelope.state, Number.MAX_SAFE_INTEGER))
+    return null;
+  return {
+    slot: parsed.envelope.slot,
+    revision: parsed.envelope.revision,
+    savedAt: parsed.envelope.savedAt,
+    chapterLabel: storyChapterLabel(parsed.envelope.state),
+  };
 }
 
-function strictEnvelope(
-  parsed: ReturnType<typeof parseStoredStoryEnvelope>,
-): Extract<StorySaveReadResult, { readonly kind: "ready" }> | null {
-  if (parsed.kind !== "ready") return null;
-  const value = parsed.envelope;
-  if (!isStoryState(value.state, Number.MAX_SAFE_INTEGER)) return null;
-  const envelope: StorySaveEnvelope = {
-    schemaVersion: 6,
-    slot: value.slot,
-    revision: value.revision,
-    savedAt: value.savedAt,
-    state: value.state,
-    story: structuredClone(value.story),
-  };
-  return { kind: "ready", envelope };
+function isValidPersistedEnvelope(
+  slot: StorySlotKey,
+  record: UserRecord,
+): boolean {
+  const parsed = parseStoredStoryEnvelope(slot, record.payload, {
+    clone: false,
+  });
+  return (
+    parsed.kind === "ready" && parsed.envelope.revision === record.revision
+  );
 }
 
 function writeFailure(error: StorageFailure): StorySaveWriteResult {

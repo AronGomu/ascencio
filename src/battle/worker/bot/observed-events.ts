@@ -1,7 +1,9 @@
 import type { EngineMessage } from "../engine/OcgCoreAdapter.ts";
 import type {
   PlayerIndex,
+  PublicCard,
   PublicDuelState,
+  PublicPlayerState,
 } from "../../duel/contracts/public-duel-state.ts";
 import {
   EngineMessageType as M,
@@ -18,12 +20,131 @@ const E = {
   CANCEL_TARGET: 97,
 } as const;
 
+const EMPTY_DETAILS: readonly unknown[] = Object.freeze([]);
+
+function zoneForEngineLocation(
+  player: PublicPlayerState | undefined,
+  location: number,
+): readonly PublicCard[] | undefined {
+  if (player === undefined) return undefined;
+  switch (location) {
+    case L.HAND:
+      return player.hand;
+    case L.MONSTER:
+      return player.monsters;
+    case L.SPELL_TRAP:
+      return player.spellsAndTraps;
+    case L.GRAVEYARD:
+      return player.graveyard;
+    case L.BANISHED:
+      return player.banished;
+    case L.EXTRA:
+      return player.extraDeck;
+    default:
+      return undefined;
+  }
+}
+
+/** Whether `eventDetails()` needs a projected `PublicDuelState` for `message`. */
+export function eventDetailsNeedsState(message: EngineMessage): boolean {
+  switch (message.type) {
+    case M.BECOME_TARGET:
+    case E.CARD_SELECTED:
+    case E.RANDOM_SELECTED:
+    case E.CARD_TARGET:
+    case E.CANCEL_TARGET:
+    case E.EQUIP:
+    case M.ATTACK:
+    case M.BATTLE:
+    case M.CHAIN_SOLVED:
+      return true;
+    case M.MOVE:
+      return (
+        message.to.overlay_sequence !== undefined ||
+        (message.to.location & L.OVERLAY) !== 0 ||
+        message.from.overlay_sequence !== undefined ||
+        (message.from.location & L.OVERLAY) !== 0
+      );
+    case M.CONFIRM_DECKTOP:
+    case E.CONFIRM_EXTRATOP: {
+      const location = message.type === M.CONFIRM_DECKTOP ? L.DECK : L.EXTRA;
+      return message.cards.every(
+        (card) =>
+          card.controller === message.player &&
+          card.location === location &&
+          card.code > 0,
+      );
+    }
+    default:
+      return false;
+  }
+}
+
+/** Fast path for messages whose details depend only on the raw message and actor. */
+export function eventDetailsWithoutState(
+  message: EngineMessage,
+  actor: PlayerIndex,
+): readonly unknown[] {
+  switch (message.type) {
+    case M.DRAW:
+      return message.player === actor
+        ? [
+            {
+              type: "own_draw",
+              cards: message.drawn.map((c) => String(c.code)),
+            },
+          ]
+        : EMPTY_DETAILS;
+    case M.CONFIRM_CARDS:
+      return message.player === actor
+        ? [
+            {
+              type: "cards_revealed",
+              cards: message.cards.map((c) => ({
+                code: String(c.code),
+                controller: c.controller,
+                location: c.location,
+                sequence: c.sequence,
+              })),
+            },
+          ]
+        : EMPTY_DETAILS;
+    case M.CHAIN_SOLVING:
+    case M.CHAIN_NEGATED:
+    case M.CHAIN_DISABLED:
+    case M.CHAINED:
+      return [{ type: "chain_progress", chainIndex: message.chain_size }];
+    case M.PAY_LIFE_POINTS:
+      return [
+        {
+          type: "life_point_cost",
+          player: message.player,
+          amount: message.amount,
+        },
+      ];
+    case M.WIN:
+      return [
+        {
+          type: "terminal_result",
+          player: message.player,
+          reason: String(message.reason),
+        },
+      ];
+    default:
+      return EMPTY_DETAILS;
+  }
+}
+
 /** Public protocol details absent from zone deltas, filtered for the observer. */
 export function eventDetails(
   message: EngineMessage,
   state: PublicDuelState,
   actor: PlayerIndex,
 ): unknown[] {
+  if (!eventDetailsNeedsState(message)) {
+    const quick = eventDetailsWithoutState(message, actor);
+    return quick.length === 0 ? [] : [...quick];
+  }
   const address = (v: {
     controller: number;
     location: number;
@@ -32,15 +153,21 @@ export function eventDetails(
   }) => {
     const location = v.location & ~L.OVERLAY;
     const p = state.players[v.controller as PlayerIndex];
-    const zone = {
-      [L.HAND]: p?.hand,
-      [L.MONSTER]: p?.monsters,
-      [L.SPELL_TRAP]: p?.spellsAndTraps,
-      [L.GRAVEYARD]: p?.graveyard,
-      [L.BANISHED]: p?.banished,
-      [L.EXTRA]: p?.extraDeck,
-    }[location];
-    const card = zone?.find((c) => c.sequence === v.sequence);
+    const zone = zoneForEngineLocation(p, location);
+    let card: PublicCard | undefined;
+    if (zone !== undefined) {
+      const direct = zone[v.sequence];
+      if (direct !== undefined && direct.sequence === v.sequence) {
+        card = direct;
+      } else {
+        for (let i = 0; i < zone.length; i += 1) {
+          if (zone[i]!.sequence === v.sequence) {
+            card = zone[i];
+            break;
+          }
+        }
+      }
+    }
     const own = v.controller === actor;
     const fixedSlot = location === L.MONSTER || location === L.SPELL_TRAP;
     const publicIdentity = location === L.GRAVEYARD || card?.faceUp === true;
@@ -81,29 +208,6 @@ export function eventDetails(
     };
   };
   switch (message.type) {
-    case M.DRAW:
-      return message.player === actor
-        ? [
-            {
-              type: "own_draw",
-              cards: message.drawn.map((c) => String(c.code)),
-            },
-          ]
-        : [];
-    case M.CONFIRM_CARDS:
-      return message.player === actor
-        ? [
-            {
-              type: "cards_revealed",
-              cards: message.cards.map((c) => ({
-                code: String(c.code),
-                controller: c.controller,
-                location: c.location,
-                sequence: c.sequence,
-              })),
-            },
-          ]
-        : [];
     case M.BECOME_TARGET:
     case E.CARD_SELECTED:
     case E.RANDOM_SELECTED:
@@ -127,11 +231,6 @@ export function eventDetails(
           target: message.target ? address(message.target) : null,
         },
       ];
-    case M.CHAIN_SOLVING:
-    case M.CHAIN_NEGATED:
-    case M.CHAIN_DISABLED:
-    case M.CHAINED:
-      return [{ type: "chain_progress", chainIndex: message.chain_size }];
     case M.CHAIN_SOLVED: {
       const link = state.chain.find((c) => c.index === message.chain_size);
       return [
@@ -166,28 +265,8 @@ export function eventDetails(
       )
         return [{ type: "material_detached", card: address(message.to) }];
       return [];
-    case M.PAY_LIFE_POINTS:
-      return [
-        {
-          type: "life_point_cost",
-          player: message.player,
-          amount: message.amount,
-        },
-      ];
     case M.CONFIRM_DECKTOP:
     case E.CONFIRM_EXTRATOP: {
-      const location = message.type === M.CONFIRM_DECKTOP ? L.DECK : L.EXTRA;
-      // These are explicit public excavations, unlike recipient-only CONFIRM_CARDS.
-      if (
-        !message.cards.every(
-          (card) =>
-            card.controller === message.player &&
-            card.location === location &&
-            card.code > 0,
-        )
-      ) {
-        return [];
-      }
       return [
         {
           type: "public_reveal",
@@ -198,14 +277,6 @@ export function eventDetails(
         },
       ];
     }
-    case M.WIN:
-      return [
-        {
-          type: "terminal_result",
-          player: message.player,
-          reason: String(message.reason),
-        },
-      ];
     default:
       return [];
   }

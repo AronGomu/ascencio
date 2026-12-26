@@ -104,3 +104,78 @@ describe("buildRestorePlan", () => {
     expect(buildRestorePlan(truncated)).toBeNull();
   });
 });
+
+describe("BoundedDuelTrace ring buffer", () => {
+  it("preserves exact FIFO order and frozen entries across wrap-around evictions", () => {
+    const recorder = new BoundedDuelTrace(
+      "ring-test",
+      SNAPSHOT,
+      [1n, 2n, 3n, 4n],
+      5,
+      100_000,
+    );
+    const mutableChoices = [choiceId("c-0")];
+    recorder.record({
+      kind: "response",
+      promptId: promptId("p-1"),
+      choiceIds: mutableChoices,
+      player: 0,
+      detail: "entry-1",
+    });
+    mutableChoices.push(choiceId("mutated-after-record"));
+    expect(recorder.snapshot().entries[0]?.choiceIds).toEqual([
+      choiceId("c-0"),
+    ]);
+
+    for (let i = 2; i <= 14; i += 1) {
+      recorder.record({
+        kind: "message",
+        messageType: i,
+        detail: `entry-${i}`,
+      });
+    }
+    const snap = recorder.snapshot();
+    expect(snap.entries.map((e) => e.sequence)).toEqual([10, 11, 12, 13, 14]);
+    expect(snap.entries.map((e) => e.detail)).toEqual([
+      "entry-10",
+      "entry-11",
+      "entry-12",
+      "entry-13",
+      "entry-14",
+    ]);
+    expect(Object.isFrozen(snap)).toBe(true);
+    expect(Object.isFrozen(snap.entries)).toBe(true);
+    for (const entry of snap.entries) expect(Object.isFrozen(entry)).toBe(true);
+  });
+
+  it("evicts oldest entries by text-unit budget and handles growth past 100 entries", () => {
+    const recorder = new BoundedDuelTrace(
+      "text-budget",
+      SNAPSHOT,
+      [1n, 2n, 3n, 4n],
+      200,
+      25,
+    );
+    for (let i = 1; i <= 10; i += 1) {
+      recorder.record({ kind: "message", detail: "a".repeat(10) });
+    }
+    const snap = recorder.snapshot();
+    expect(snap.entries).toHaveLength(2);
+    expect(snap.entries.map((e) => e.sequence)).toEqual([9, 10]);
+
+    const large = new BoundedDuelTrace(
+      "large-ring",
+      SNAPSHOT,
+      [1n, 2n, 3n, 4n],
+      128,
+      900_000,
+    );
+    for (let i = 1; i <= 300; i += 1) {
+      large.record({ kind: "message", messageType: i });
+    }
+    const largeSnap = large.snapshot();
+    expect(largeSnap.entries).toHaveLength(128);
+    expect(largeSnap.entries[0]?.sequence).toBe(173);
+    expect(largeSnap.entries.at(-1)?.sequence).toBe(300);
+  });
+});

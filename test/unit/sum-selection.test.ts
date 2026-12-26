@@ -4,6 +4,7 @@ import {
   findValidContributionSelection,
   isValidContributionTotal,
 } from "../../src/battle/worker/protocol/sum-selection.ts";
+import { findValidContributionSelectionByCounts } from "../../src/battle/duel/prompt-sum.ts";
 
 describe("sum selection", () => {
   it("decodes packed alternative contributions", () => {
@@ -102,6 +103,50 @@ describe("sum selection", () => {
         1,
       ),
     ).toEqual([]);
+  });
+
+  it("matches single-count selection order in findValidContributionSelectionByCounts", () => {
+    const atkCandidates = [
+      101, 157, 211, 263, 317, 373, 431, 487, 541, 599, 653, 709,
+    ].map((contribution, i) => ({
+      contribution,
+      ...(i % 4 === 0 ? { alternativeContribution: contribution + 150 } : {}),
+    }));
+    const countOrders = [
+      [1, 2, 3, 4, 5, 6, 7, 8],
+      [8, 7, 6, 5, 4, 3, 2, 1],
+      [3, 5, 2, 7, 4],
+    ];
+    for (const mode of ["exact", "atLeast"] as const) {
+      for (const target of [900, 2100, 3500]) {
+        for (const counts of countOrders) {
+          let expected: readonly number[] | null = null;
+          for (const c of counts) {
+            const found = findValidContributionSelection(
+              atkCandidates,
+              [],
+              target,
+              mode,
+              c,
+              c,
+            );
+            if (found !== null) {
+              expected = found;
+              break;
+            }
+          }
+          expect(
+            findValidContributionSelectionByCounts(
+              atkCandidates,
+              [],
+              target,
+              mode,
+              counts,
+            ),
+          ).toEqual(expected);
+        }
+      }
+    }
   });
 });
 

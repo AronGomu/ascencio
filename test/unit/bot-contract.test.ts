@@ -321,3 +321,45 @@ it.each([0, 1] as const)(
     expect(JSON.stringify(visible)).not.toContain("Secret");
   },
 );
+
+it("deep-freezes permittedState wrappers and reuses frozen preSideGames without mutating inputs", async () => {
+  const { permittedState } =
+    await import("../../src/battle/worker/bot/actor-observation.ts");
+  const { cloneSideboardInput } =
+    await import("../../src/battle/worker/bot/bot-match.ts");
+  const { RICH_PUBLIC_DUEL_STATE } =
+    await import("../fixtures/board-public-states.ts");
+  const mutable = structuredClone(RICH_PUBLIC_DUEL_STATE);
+  const filtered = permittedState(mutable, 1);
+  expect(Object.isFrozen(mutable)).toBe(false);
+  expect(Object.isFrozen(filtered)).toBe(true);
+  expect(Object.isFrozen(filtered.players)).toBe(true);
+  expect(Object.isFrozen(filtered.chain)).toBe(true);
+  for (const player of filtered.players) {
+    expect(Object.isFrozen(player)).toBe(true);
+    expect(Object.isFrozen(player.hand)).toBe(true);
+    expect(Object.isFrozen(player.deck)).toBe(true);
+    expect(Object.isFrozen(player.extraDeck)).toBe(true);
+    expect(Object.isFrozen(player.monsters)).toBe(true);
+    expect(Object.isFrozen(player.spellsAndTraps)).toBe(true);
+    expect(Object.isFrozen(player.graveyard)).toBe(true);
+    expect(Object.isFrozen(player.banished)).toBe(true);
+  }
+
+  const frozenGames = Object.freeze([
+    Object.freeze({ gameId: "g1", decisions: Object.freeze([]) }),
+    Object.freeze({ gameId: "g2", decisions: Object.freeze([]) }),
+  ] as const);
+  const clonedFrozen = cloneSideboardInput(deck, frozenGames);
+  expect(clonedFrozen.preSideGames).toBe(frozenGames);
+  expect(clonedFrozen.deck).not.toBe(deck);
+  expect(clonedFrozen.deck).toEqual(deck);
+
+  const mutableGames = [
+    { gameId: "g1", decisions: [] },
+    { gameId: "g2", decisions: [] },
+  ] as const;
+  const clonedMutable = cloneSideboardInput(deck, mutableGames);
+  expect(clonedMutable.preSideGames).not.toBe(mutableGames);
+  expect(clonedMutable.preSideGames).toEqual(mutableGames);
+});

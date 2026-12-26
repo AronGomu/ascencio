@@ -112,6 +112,37 @@ interface MutablePlayer {
   spellsAndTraps: MutableCard[];
   graveyard: MutableCard[];
   banished: MutableCard[];
+  dirtyFlags: number;
+}
+
+const EMPTY_FROZEN_ARRAY: readonly never[] = Object.freeze([]);
+const DIRTY_HAND = 1 << 0;
+const DIRTY_EXTRA = 1 << 1;
+const DIRTY_MONSTERS = 1 << 2;
+const DIRTY_SPELL_TRAP = 1 << 3;
+const DIRTY_GRAVEYARD = 1 << 4;
+const DIRTY_BANISHED = 1 << 5;
+const DIRTY_SCALAR = 1 << 6;
+const DIRTY_ALL = 0x7f;
+
+function zoneDirtyBit(location: PublicLocation): number {
+  switch (location) {
+    case "hand":
+      return DIRTY_HAND;
+    case "extra":
+      return DIRTY_EXTRA;
+    case "monster":
+      return DIRTY_MONSTERS;
+    case "spellTrap":
+    case "field":
+      return DIRTY_SPELL_TRAP;
+    case "graveyard":
+      return DIRTY_GRAVEYARD;
+    case "banished":
+      return DIRTY_BANISHED;
+    case "deck":
+      return DIRTY_SCALAR;
+  }
 }
 
 export interface EngineCardAddress {
@@ -168,6 +199,8 @@ export class DuelStateProjector {
   readonly #players: [MutablePlayer, MutablePlayer];
   #validatedPlayers: readonly PublicPlayerState[] | undefined;
   #validatedCounterText = 0;
+  #chainProjection: readonly PublicChainLink[] | undefined = EMPTY_FROZEN_ARRAY;
+  #chainTextUnits = 0;
   #revision = 0;
   #turn = 0;
   #turnPlayer: PlayerIndex = 0;
@@ -207,6 +240,29 @@ export class DuelStateProjector {
     this.#seedOwnExtraDeck(initialExtraDeckOrders[viewer]);
   }
 
+  get turn(): number {
+    return this.#turn;
+  }
+
+  get phase(): DuelPhase {
+    return this.#phase;
+  }
+
+  hasFieldCard(
+    controller: PlayerIndex,
+    rawLocation: number,
+    sequence: number,
+  ): boolean {
+    const base = rawLocation & ~EngineLocation.OVERLAY;
+    const player = this.#players[controller];
+    const cards =
+      base === EngineLocation.MONSTER ? player.monsters : player.spellsAndTraps;
+    for (let i = 0; i < cards.length; i += 1) {
+      if (cards[i]!.sequence === sequence) return true;
+    }
+    return false;
+  }
+
   checkpoint(): ProjectionCheckpoint {
     return structuredClone({
       players: this.#players,
@@ -224,6 +280,11 @@ export class DuelStateProjector {
     const restored = structuredClone(checkpoint);
     this.#players[0] = restored.players[0];
     this.#players[1] = restored.players[1];
+    this.#players[0].dirtyFlags = DIRTY_ALL;
+    this.#players[1].dirtyFlags = DIRTY_ALL;
+    this.#validatedPlayers = undefined;
+    this.#chainProjection = undefined;
+    this.#chainTextUnits = 0;
     this.#revision = restored.revision;
     this.#turn = restored.turn;
     this.#turnPlayer = restored.turnPlayer;
@@ -526,20 +587,24 @@ export class DuelStateProjector {
           direct: message.target === null,
         });
         break;
-      case EngineMessageType.DAMAGE:
-        this.#players[asPlayer(message.player)].lifePoints = Math.max(
+      case EngineMessageType.DAMAGE: {
+        const player = asPlayer(message.player);
+        this.#players[player].lifePoints = Math.max(
           0,
-          this.#players[asPlayer(message.player)].lifePoints - message.amount,
+          this.#players[player].lifePoints - message.amount,
         );
+        this.#players[player].dirtyFlags |= DIRTY_SCALAR;
         events.push({
           type: "damage",
-          player: asPlayer(message.player),
+          player,
           amount: message.amount,
         });
         break;
+      }
       case EngineMessageType.PAY_LIFE_POINTS: {
         const player = asPlayer(message.player);
         this.#players[player].lifePoints -= message.amount;
+        this.#players[player].dirtyFlags |= DIRTY_SCALAR;
         events.push({
           type: "lifePointsChanged",
           player,
@@ -547,22 +612,28 @@ export class DuelStateProjector {
         });
         break;
       }
-      case EngineMessageType.RECOVER:
-        this.#players[asPlayer(message.player)].lifePoints += message.amount;
+      case EngineMessageType.RECOVER: {
+        const player = asPlayer(message.player);
+        this.#players[player].lifePoints += message.amount;
+        this.#players[player].dirtyFlags |= DIRTY_SCALAR;
         events.push({
           type: "recover",
-          player: asPlayer(message.player),
+          player,
           amount: message.amount,
         });
         break;
-      case EngineMessageType.LIFE_POINTS_UPDATE:
-        this.#players[asPlayer(message.player)].lifePoints = message.lp;
+      }
+      case EngineMessageType.LIFE_POINTS_UPDATE: {
+        const player = asPlayer(message.player);
+        this.#players[player].lifePoints = message.lp;
+        this.#players[player].dirtyFlags |= DIRTY_SCALAR;
         events.push({
           type: "lifePointsChanged",
-          player: asPlayer(message.player),
+          player,
           lifePoints: message.lp,
         });
         break;
+      }
       case EngineMessageType.ADD_COUNTER:
       case EngineMessageType.REMOVE_COUNTER: {
         const request = this.#updateCounter(
@@ -607,8 +678,12 @@ export class DuelStateProjector {
         break;
       case EngineMessageType.CHAIN_END: {
         const hadChain = this.#chain.length > 0;
-        this.#chain = [];
-        if (hadChain) events.push({ type: "chainChanged", size: 0 });
+        if (hadChain) {
+          this.#chain = [];
+          this.#chainProjection = EMPTY_FROZEN_ARRAY;
+          this.#chainTextUnits = 0;
+          events.push({ type: "chainChanged", size: 0 });
+        }
         break;
       }
       case EngineMessageType.HINT:
@@ -723,10 +798,12 @@ export class DuelStateProjector {
       }
       state.extraDeck = next;
       state.extraDeckCount = records.length;
+      state.dirtyFlags |= DIRTY_EXTRA | DIRTY_SCALAR;
       this.snapshot();
     } catch (error) {
       state.extraDeck = previous;
       state.extraDeckCount = previousCount;
+      state.dirtyFlags |= DIRTY_EXTRA | DIRTY_SCALAR;
       this.#cardSequence = previousCardSequence;
       throw error;
     }
@@ -791,9 +868,11 @@ export class DuelStateProjector {
         };
       });
       host.overlayMaterials = next;
+      player.dirtyFlags |= DIRTY_MONSTERS;
       this.snapshot();
     } catch (error) {
       host.overlayMaterials = previous;
+      player.dirtyFlags |= DIRTY_MONSTERS;
       this.#cardSequence = previousCardSequence;
       throw error;
     }
@@ -827,63 +906,113 @@ export class DuelStateProjector {
         };
       });
       this.#revision += 1;
+      player.dirtyFlags |= zoneDirtyBit(location);
       this.snapshot();
     } catch (error) {
       host.counters = previous;
+      player.dirtyFlags |= zoneDirtyBit(location);
       this.#revision = previousRevision;
       throw error;
     }
   }
 
   snapshot(): PublicDuelState {
-    const players: [PublicPlayerState, PublicPlayerState] = [
-      immutablePlayer(0, this.#players[0], this.#viewer === 0),
-      immutablePlayer(1, this.#players[1], this.#viewer === 1),
-    ];
+    const p0 = immutablePlayer(0, this.#players[0], this.#viewer === 0);
+    const p1 = immutablePlayer(1, this.#players[1], this.#viewer === 1);
+    const players: [PublicPlayerState, PublicPlayerState] = [p0, p1];
     // Immutable projection identity is the validation cache key. A counter,
     // hidden identity or zone change produces a new projection and rechecks all
     // invariants. Phase-only messages reuse already validated card collections.
-    if (!this.#validatedPlayers?.every((p, i) => p === players[i])) {
-      const allVisibleCards = players.flatMap((player) => [
-        ...player.hand,
-        ...player.extraDeck,
-        ...player.monsters,
-        ...player.spellsAndTraps,
-        ...player.graveyard,
-        ...player.banished,
-      ]);
-      const allInstanceIds = allVisibleCards.flatMap((card) => [
-        card.instanceId,
-        ...card.overlayMaterials.map((material) => material.instanceId),
-      ]);
-      if (allInstanceIds.length > 256)
-        throw new Error("Public state exceeds 256 physical card instances");
-      const ids = new Set(allInstanceIds);
-      if (ids.size !== allInstanceIds.length)
-        throw new Error("A card instance occupies multiple public zones");
-      const counterEntries = allVisibleCards.reduce(
-        (total, card) => total + card.counters.length,
-        0,
-      );
-      if (counterEntries > 1_024)
-        throw new Error("Public state exceeds 1024 counter entries");
+    const validated = this.#validatedPlayers;
+    if (validated === undefined || validated[0] !== p0 || validated[1] !== p1) {
+      const ids = new Set<string>();
+      let instanceCount = 0;
+      let counterEntries = 0;
+      let counterText = 0;
+      for (let pi = 0; pi < 2; pi += 1) {
+        const player = players[pi]!;
+        const zones = [
+          player.hand,
+          player.extraDeck,
+          player.monsters,
+          player.spellsAndTraps,
+          player.graveyard,
+          player.banished,
+        ];
+        for (let zi = 0; zi < zones.length; zi += 1) {
+          const zone = zones[zi]!;
+          for (let ci = 0; ci < zone.length; ci += 1) {
+            const card = zone[ci]!;
+            instanceCount += 1;
+            if (instanceCount > 256)
+              throw new Error(
+                "Public state exceeds 256 physical card instances",
+              );
+            if (ids.has(card.instanceId))
+              throw new Error("A card instance occupies multiple public zones");
+            ids.add(card.instanceId);
+            const materials = card.overlayMaterials;
+            for (let mi = 0; mi < materials.length; mi += 1) {
+              const material = materials[mi]!;
+              instanceCount += 1;
+              if (instanceCount > 256)
+                throw new Error(
+                  "Public state exceeds 256 physical card instances",
+                );
+              if (ids.has(material.instanceId))
+                throw new Error(
+                  "A card instance occupies multiple public zones",
+                );
+              ids.add(material.instanceId);
+            }
+            const counters = card.counters;
+            if (counters.length > 0) {
+              counterEntries += counters.length;
+              if (counterEntries > 1_024)
+                throw new Error("Public state exceeds 1024 counter entries");
+              for (let ki = 0; ki < counters.length; ki += 1) {
+                counterText += counters[ki]!.name.length;
+              }
+            }
+          }
+        }
+      }
       assertConcealedOpponentIdentities(players[this.#viewer === 0 ? 1 : 0]);
 
-      this.#validatedCounterText = allVisibleCards.reduce(
-        (sum, card) =>
-          sum + card.counters.reduce((n, c) => n + c.name.length, 0),
-        0,
-      );
+      this.#validatedCounterText = counterText;
       this.#validatedPlayers = players;
     }
-    const textUnits =
-      this.#validatedCounterText +
-      this.#chain.reduce(
-        (sum, link) =>
-          sum + link.label.length + (link.description?.length ?? 0),
-        0,
-      );
-    if (textUnits > 262_144) throw new Error("Public state exceeds text limit");
+
+    let chain = this.#chainProjection;
+    if (chain === undefined) {
+      if (this.#chain.length === 0) {
+        chain = EMPTY_FROZEN_ARRAY;
+        this.#chainTextUnits = 0;
+      } else {
+        let chainText = 0;
+        const projectedChain = new Array<PublicChainLink>(this.#chain.length);
+        for (let i = 0; i < this.#chain.length; i += 1) {
+          const link = this.#chain[i]!;
+          chainText += link.label.length + (link.description?.length ?? 0);
+          projectedChain[i] = Object.freeze({
+            ...link,
+            ...(link.targets === undefined
+              ? {}
+              : {
+                  targets:
+                    link.targets.length === 0
+                      ? EMPTY_FROZEN_ARRAY
+                      : Object.freeze([...link.targets]),
+                }),
+          });
+        }
+        chain = Object.freeze(projectedChain);
+        this.#chainTextUnits = chainText;
+      }
+      this.#chainProjection = chain;
+    }
+    if (this.#validatedCounterText + this.#chainTextUnits > 262_144)
+      throw new Error("Public state exceeds text limit");
 
     return Object.freeze({
       snapshotId: this.#snapshotId,
@@ -893,16 +1022,7 @@ export class DuelStateProjector {
       phase: this.#phase,
       layout: this.#layout,
       players: Object.freeze(players),
-      chain: Object.freeze(
-        this.#chain.map((link): PublicChainLink =>
-          Object.freeze({
-            ...link,
-            ...(link.targets === undefined
-              ? {}
-              : { targets: Object.freeze([...link.targets]) }),
-          }),
-        ),
-      ),
+      chain,
     });
   }
 
@@ -948,8 +1068,10 @@ export class DuelStateProjector {
       if (
         stored !== undefined &&
         (controller === this.#viewer || isFixedLocation(location))
-      )
+      ) {
         stored.code = reveal.code;
+        this.#players[controller].dirtyFlags |= zoneDirtyBit(location);
+      }
     }
   }
 
@@ -1011,21 +1133,27 @@ export class DuelStateProjector {
   }
 
   #clearDeckReveals(player: PlayerIndex): void {
-    this.#players[player].deckReveals.clear();
+    const state = this.#players[player];
+    if (state.deckReveals.size === 0) return;
+    state.deckReveals.clear();
+    state.dirtyFlags |= DIRTY_SCALAR;
   }
 
   #shiftDeckRevealsAfterDraw(player: PlayerIndex, drawn: number): void {
     const state = this.#players[player];
-    state.deckReveals = new Map(
-      [...state.deckReveals].flatMap(([offset, code]) =>
-        offset >= drawn ? [[offset - drawn, code] as const] : [],
-      ),
-    );
+    if (state.deckReveals.size === 0) return;
+    const next = new Map<number, CardCode>();
+    for (const [offset, code] of state.deckReveals) {
+      if (offset >= drawn) next.set(offset - drawn, code);
+    }
+    state.deckReveals = next;
+    state.dirtyFlags |= DIRTY_SCALAR;
   }
 
   #revealDeckTop(player: PlayerIndex, codes: readonly CardCode[]): void {
     const state = this.#players[player];
     codes.forEach((code, offset) => state.deckReveals.set(offset, code));
+    if (codes.length > 0) state.dirtyFlags |= DIRTY_SCALAR;
   }
 
   #revealDeckPosition(
@@ -1034,16 +1162,23 @@ export class DuelStateProjector {
     code: CardCode,
   ): void {
     const state = this.#players[player];
-    if (offset >= 0 && offset < state.deckCount)
+    if (offset >= 0 && offset < state.deckCount) {
       state.deckReveals.set(offset, code);
+      state.dirtyFlags |= DIRTY_SCALAR;
+    }
   }
 
   #truncateDeckReveals(player: PlayerIndex): void {
     const state = this.#players[player];
+    if (state.deckReveals.size === 0) return;
+    let deleted = false;
     for (const offset of state.deckReveals.keys()) {
-      if (offset < 0 || offset >= state.deckCount)
+      if (offset < 0 || offset >= state.deckCount) {
         state.deckReveals.delete(offset);
+        deleted = true;
+      }
     }
+    if (deleted) state.dirtyFlags |= DIRTY_SCALAR;
   }
 
   #draw(
@@ -1064,6 +1199,7 @@ export class DuelStateProjector {
       state.hand.push(card);
     }
     state.handCount = state.hand.length;
+    state.dirtyFlags |= DIRTY_SCALAR | DIRTY_HAND;
   }
 
   #shuffleHand(player: PlayerIndex, codes: readonly number[]): void {
@@ -1073,6 +1209,7 @@ export class DuelStateProjector {
         this.#rotatePublicIdentity(card);
         delete card.code;
       }
+      this.#players[player].dirtyFlags |= DIRTY_HAND;
       return;
     }
     const hand = this.#players[player].hand;
@@ -1096,6 +1233,7 @@ export class DuelStateProjector {
        card, so the hand the player is looking at stays put (ADR-047). */
     hand.splice(0, hand.length, ...reordered);
     resequence(hand);
+    this.#players[player].dirtyFlags |= DIRTY_HAND;
   }
 
   #shuffleSetCards(
@@ -1292,6 +1430,18 @@ export class DuelStateProjector {
     if (toLocation === "extra") toPlayer.extraDeckCount += 1;
     fromPlayer.handCount = fromPlayer.hand.length;
     toPlayer.handCount = toPlayer.hand.length;
+    if (
+      fromLocation === "deck" ||
+      fromLocation === "extra" ||
+      fromLocation === "hand"
+    )
+      fromPlayer.dirtyFlags |= DIRTY_SCALAR;
+    if (
+      toLocation === "deck" ||
+      toLocation === "extra" ||
+      toLocation === "hand"
+    )
+      toPlayer.dirtyFlags |= DIRTY_SCALAR;
     return {
       ...(toVisible
         ? card.code === undefined
@@ -1405,6 +1555,7 @@ export class DuelStateProjector {
       sourceHost!.overlayMaterials.forEach((entry, sequence) => {
         entry.sequence = sequence;
       });
+      this.#players[from.controller].dirtyFlags |= DIRTY_MONSTERS;
     } else if (fromOverlay && !toOverlay) {
       /* Nothing to take out of an unmodelled pile: the unit becomes visible
          for the first time at its destination. */
@@ -1461,6 +1612,7 @@ export class DuelStateProjector {
       host.overlayMaterials.forEach((entry, sequence) => {
         entry.sequence = sequence;
       });
+      this.#players[to.controller].dirtyFlags |= DIRTY_MONSTERS;
     } else if (toOverlay) {
       /* The unit is now inside an unmodelled pile. It has already left every
          public zone above, and it comes back into view through the host's own
@@ -1499,6 +1651,18 @@ export class DuelStateProjector {
       this.#players[from.controller].hand.length;
     this.#players[to.controller].handCount =
       this.#players[to.controller].hand.length;
+    if (
+      fromLocation === "deck" ||
+      fromLocation === "extra" ||
+      fromLocation === "hand"
+    )
+      this.#players[from.controller].dirtyFlags |= DIRTY_SCALAR;
+    if (
+      toLocation === "deck" ||
+      toLocation === "extra" ||
+      toLocation === "hand"
+    )
+      this.#players[to.controller].dirtyFlags |= DIRTY_SCALAR;
     const eventCode =
       toVisible && rawCode > 0
         ? cardCode(rawCode)
@@ -1556,6 +1720,7 @@ export class DuelStateProjector {
       this.#rotatePublicIdentity(card);
       delete card.code;
     }
+    player.dirtyFlags |= zoneDirtyBit(publicLocation);
   }
 
   #updateCounter(
@@ -1591,6 +1756,7 @@ export class DuelStateProjector {
       const next = current.count - count;
       if (next === 0) host.counters.splice(index, 1);
       else current.count = next;
+      this.#players[player].dirtyFlags |= zoneDirtyBit(location);
       return undefined;
     }
     const next = (current?.count ?? 0) + count;
@@ -1606,6 +1772,7 @@ export class DuelStateProjector {
       host.counters.push({ type, name, count: next });
       host.counters.sort((left, right) => left.type - right.type);
     } else current.count = next;
+    this.#players[player].dirtyFlags |= zoneDirtyBit(location);
     return undefined;
   }
 
@@ -1712,6 +1879,7 @@ export class DuelStateProjector {
       phase: "pending",
       outcome: "normal",
     });
+    this.#chainProjection = undefined;
   }
 
   #chainSource(message: {
@@ -1794,6 +1962,7 @@ export class DuelStateProjector {
       );
     }
     link.targets = targets;
+    this.#chainProjection = undefined;
   }
 
   #requireChainLink(index: number): MutableChainLink {
@@ -1807,6 +1976,7 @@ export class DuelStateProjector {
 
   #setChainPhase(index: number, phase: PublicChainPhase): void {
     this.#requireChainLink(index).phase = phase;
+    this.#chainProjection = undefined;
   }
 
   #setChainOutcome(
@@ -1814,8 +1984,10 @@ export class DuelStateProjector {
     outcome: Exclude<PublicChainOutcome, "normal">,
   ): void {
     const link = this.#requireChainLink(index);
-    if (link.outcome !== "negated" || outcome === "negated")
+    if (link.outcome !== "negated" || outcome === "negated") {
       link.outcome = outcome;
+      this.#chainProjection = undefined;
+    }
   }
 
   #counterName(type: number): string {
@@ -1890,7 +2062,54 @@ function mutablePlayer(
     spellsAndTraps: [],
     graveyard: [],
     banished: [],
+    dirtyFlags: DIRTY_ALL,
   };
+}
+
+// Static frozen templates for unrevealed deck slots avoid allocating 40+ frozen
+// objects on every draw when deckReveals is empty.
+const UNREVEALED_DECK_SLOTS: [PublicCard[], PublicCard[]] = [[], []];
+const UNREVEALED_DECK_ARRAYS: [
+  (readonly PublicCard[])[],
+  (readonly PublicCard[])[],
+] = [[EMPTY_FROZEN_ARRAY], [EMPTY_FROZEN_ARRAY]];
+
+function unrevealedDeckSlot(player: PlayerIndex, offset: number): PublicCard {
+  const cache = UNREVEALED_DECK_SLOTS[player];
+  let slot = cache[offset];
+  if (slot === undefined) {
+    slot = Object.freeze({
+      instanceId: cardInstanceId(`deck-p${player}-${offset}`),
+      owner: player,
+      controller: player,
+      location: "deck" as const,
+      sequence: offset,
+      position: "faceDownAttack" as const,
+      faceUp: false,
+      counters: EMPTY_FROZEN_ARRAY,
+      overlayMaterials: EMPTY_FROZEN_ARRAY,
+    });
+    cache[offset] = slot;
+  }
+  return slot;
+}
+
+function unrevealedDeckArray(
+  player: PlayerIndex,
+  count: number,
+): readonly PublicCard[] {
+  if (count <= 0) return EMPTY_FROZEN_ARRAY;
+  const arrays = UNREVEALED_DECK_ARRAYS[player];
+  let arr = arrays[count];
+  if (arr === undefined) {
+    const slots = new Array<PublicCard>(count);
+    for (let offset = 0; offset < count; offset += 1) {
+      slots[offset] = unrevealedDeckSlot(player, offset);
+    }
+    arr = Object.freeze(slots);
+    arrays[count] = arr;
+  }
+  return arr;
 }
 
 // Weak caches retain immutable projections only while their game-local source
@@ -1909,6 +2128,8 @@ function projectDeck(
   player: MutablePlayer,
   index: PlayerIndex,
 ): readonly PublicCard[] {
+  if (player.deckReveals.size === 0)
+    return unrevealedDeckArray(index, player.deckCount);
   const cached = deckProjectionCache.get(player);
   if (
     cached &&
@@ -1919,25 +2140,24 @@ function projectDeck(
     )
   )
     return cached.cards;
-  const slots: PublicCard[] = [];
+  const slots = new Array<PublicCard>(player.deckCount);
   for (let offset = 0; offset < player.deckCount; offset += 1) {
     const code = player.deckReveals.get(offset);
-    slots.push(
-      Object.freeze({
-        instanceId: cardInstanceId(`deck-p${index}-${offset}`),
-        ...(code === undefined ? {} : { code }),
-        owner: index,
-        controller: index,
-        location: "deck" as const,
-        sequence: offset,
-        position: (code === undefined
-          ? "faceDownAttack"
-          : "faceUpAttack") as CardPosition,
-        faceUp: code !== undefined,
-        counters: Object.freeze([]),
-        overlayMaterials: Object.freeze([]),
-      }),
-    );
+    slots[offset] =
+      code === undefined
+        ? unrevealedDeckSlot(index, offset)
+        : Object.freeze({
+            instanceId: cardInstanceId(`deck-p${index}-${offset}`),
+            code,
+            owner: index,
+            controller: index,
+            location: "deck" as const,
+            sequence: offset,
+            position: "faceUpAttack" as const,
+            faceUp: true,
+            counters: EMPTY_FROZEN_ARRAY,
+            overlayMaterials: EMPTY_FROZEN_ARRAY,
+          });
   }
   const cards = Object.freeze(slots);
   deckProjectionCache.set(player, {
@@ -1948,28 +2168,87 @@ function projectDeck(
   return cards;
 }
 
+function projectZone(
+  source: readonly MutableCard[],
+  previous: readonly PublicCard[] | undefined,
+): readonly PublicCard[] {
+  if (source.length === 0) return EMPTY_FROZEN_ARRAY;
+  if (previous !== undefined && previous.length === source.length) {
+    let same = true;
+    let projected: PublicCard[] | undefined;
+    for (let i = 0; i < source.length; i += 1) {
+      const card = immutableCard(source[i]!);
+      if (card !== previous[i]) {
+        if (same) {
+          same = false;
+          projected = previous.slice(0, i);
+        }
+        projected!.push(card);
+      } else if (projected !== undefined) {
+        projected.push(card);
+      }
+    }
+    if (same) return previous;
+    return Object.freeze(projected!);
+  }
+  const projected = new Array<PublicCard>(source.length);
+  for (let i = 0; i < source.length; i += 1) {
+    projected[i] = immutableCard(source[i]!);
+  }
+  return Object.freeze(projected);
+}
+
 function immutablePlayer(
   player: PlayerIndex,
   value: MutablePlayer,
   includeHandIdentities: boolean,
 ): PublicPlayerState {
   const old = playerProjectionCache.get(value);
-  const deck = projectDeck(value, player);
-  const equalCards = (a: readonly MutableCard[], b: readonly PublicCard[]) =>
-    a.length === b.length && a.every((c, i) => immutableCard(c) === b[i]);
+  const dirty = value.dirtyFlags;
+  if (old !== undefined && dirty === 0) return old;
+  const deck =
+    old !== undefined && (dirty & DIRTY_SCALAR) === 0
+      ? old.deck
+      : projectDeck(value, player);
+  const hand = !includeHandIdentities
+    ? EMPTY_FROZEN_ARRAY
+    : old !== undefined && (dirty & DIRTY_HAND) === 0
+      ? old.hand
+      : projectZone(value.hand, old?.hand);
+  const extraDeck =
+    old !== undefined && (dirty & DIRTY_EXTRA) === 0
+      ? old.extraDeck
+      : projectZone(value.extraDeck, old?.extraDeck);
+  const monsters =
+    old !== undefined && (dirty & DIRTY_MONSTERS) === 0
+      ? old.monsters
+      : projectZone(value.monsters, old?.monsters);
+  const spellsAndTraps =
+    old !== undefined && (dirty & DIRTY_SPELL_TRAP) === 0
+      ? old.spellsAndTraps
+      : projectZone(value.spellsAndTraps, old?.spellsAndTraps);
+  const graveyard =
+    old !== undefined && (dirty & DIRTY_GRAVEYARD) === 0
+      ? old.graveyard
+      : projectZone(value.graveyard, old?.graveyard);
+  const banished =
+    old !== undefined && (dirty & DIRTY_BANISHED) === 0
+      ? old.banished
+      : projectZone(value.banished, old?.banished);
+  value.dirtyFlags = 0;
   if (
-    old &&
+    old !== undefined &&
     old.deck === deck &&
     old.lifePoints === value.lifePoints &&
     old.deckCount === value.deckCount &&
     old.extraDeckCount === value.extraDeckCount &&
     old.handCount === value.handCount &&
-    (!includeHandIdentities || equalCards(value.hand, old.hand)) &&
-    equalCards(value.extraDeck, old.extraDeck) &&
-    equalCards(value.monsters, old.monsters) &&
-    equalCards(value.spellsAndTraps, old.spellsAndTraps) &&
-    equalCards(value.graveyard, old.graveyard) &&
-    equalCards(value.banished, old.banished)
+    old.hand === hand &&
+    old.extraDeck === extraDeck &&
+    old.monsters === monsters &&
+    old.spellsAndTraps === spellsAndTraps &&
+    old.graveyard === graveyard &&
+    old.banished === banished
   )
     return old;
   const result = Object.freeze({
@@ -1979,14 +2258,12 @@ function immutablePlayer(
     deck,
     extraDeckCount: value.extraDeckCount,
     handCount: value.handCount,
-    hand: Object.freeze(
-      includeHandIdentities ? value.hand.map(immutableCard) : [],
-    ),
-    extraDeck: Object.freeze(value.extraDeck.map(immutableCard)),
-    monsters: Object.freeze(value.monsters.map(immutableCard)),
-    spellsAndTraps: Object.freeze(value.spellsAndTraps.map(immutableCard)),
-    graveyard: Object.freeze(value.graveyard.map(immutableCard)),
-    banished: Object.freeze(value.banished.map(immutableCard)),
+    hand,
+    extraDeck,
+    monsters,
+    spellsAndTraps,
+    graveyard,
+    banished,
   });
   playerProjectionCache.set(value, result);
   return result;
@@ -2007,38 +2284,46 @@ function immutableCard(value: MutableCard): PublicCard {
     old.faceUp === value.faceUp &&
     old.counters.length === value.counters.length &&
     old.overlayMaterials.length === value.overlayMaterials.length &&
-    value.counters.every((v, i) => {
-      const c = old.counters[i]!;
-      return c.type === v.type && c.name === v.name && c.count === v.count;
-    }) &&
-    value.overlayMaterials.every((v, i) => {
-      const c = old.overlayMaterials[i]!;
-      return (
-        c.instanceId === v.instanceId &&
-        c.code === v.code &&
-        c.identityVisible === v.identityVisible &&
-        c.sequence === v.sequence
-      );
-    })
+    (value.counters.length === 0 ||
+      value.counters.every((v, i) => {
+        const c = old.counters[i]!;
+        return c.type === v.type && c.name === v.name && c.count === v.count;
+      })) &&
+    (value.overlayMaterials.length === 0 ||
+      value.overlayMaterials.every((v, i) => {
+        const c = old.overlayMaterials[i]!;
+        return (
+          c.instanceId === v.instanceId &&
+          c.code === v.code &&
+          c.identityVisible === v.identityVisible &&
+          c.sequence === v.sequence
+        );
+      }))
   )
     return old;
   const result = Object.freeze({
     ...value,
-    counters: Object.freeze(
-      value.counters.map((counter): PublicCounter =>
-        Object.freeze({ ...counter }),
-      ),
-    ),
-    overlayMaterials: Object.freeze(
-      value.overlayMaterials.map((material): PublicOverlayMaterial =>
-        Object.freeze({
-          instanceId: material.instanceId,
-          code: material.code,
-          identityVisible: material.identityVisible,
-          sequence: material.sequence,
-        }),
-      ),
-    ),
+    counters:
+      value.counters.length === 0
+        ? EMPTY_FROZEN_ARRAY
+        : Object.freeze(
+            value.counters.map((counter): PublicCounter =>
+              Object.freeze({ ...counter }),
+            ),
+          ),
+    overlayMaterials:
+      value.overlayMaterials.length === 0
+        ? EMPTY_FROZEN_ARRAY
+        : Object.freeze(
+            value.overlayMaterials.map((material): PublicOverlayMaterial =>
+              Object.freeze({
+                instanceId: material.instanceId,
+                code: material.code,
+                identityVisible: material.identityVisible,
+                sequence: material.sequence,
+              }),
+            ),
+          ),
   });
   cardProjectionCache.set(value, result);
   return result;
@@ -2099,10 +2384,14 @@ function removePublicCard(
       (card) => card.location === location && card.sequence === sequence,
     );
     if (index < 0) return undefined;
+    player.dirtyFlags |= zoneDirtyBit(location);
     return zone.splice(index, 1)[0];
   }
   const [card] = zone.splice(sequence, 1);
-  resequence(zone);
+  if (card !== undefined) {
+    resequence(zone);
+    player.dirtyFlags |= zoneDirtyBit(location);
+  }
   return card;
 }
 
@@ -2125,6 +2414,7 @@ function insertPublicCard(
   else delete card.displayOrder;
   const zone = publicZone(player, location);
   if (zone === null) return false;
+  player.dirtyFlags |= zoneDirtyBit(location);
   if (isFixedLocation(location)) {
     zone.push(card);
     return true;

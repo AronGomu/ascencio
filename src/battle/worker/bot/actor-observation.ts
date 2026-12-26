@@ -1,11 +1,14 @@
 import {
   eventDetails,
+  eventDetailsNeedsState,
+  eventDetailsWithoutState,
   observedEventName,
   isPromptMessage,
   type BotObservedEvent,
 } from "./observed-events.ts";
 import type {
   PlayerIndex,
+  PublicChainLink,
   PublicDuelState,
   PublicCard,
   PublicPlayerState,
@@ -23,11 +26,213 @@ import type {
 import type { DuelSession } from "../engine/DuelSession.ts";
 import { EngineLocation, EngineQueryFlag } from "../engine/engine-constants.ts";
 
+const EMPTY_FROZEN_ARRAY: readonly never[] = Object.freeze([]);
 const permittedPlayers = new WeakMap<
   PublicPlayerState,
-  Map<PlayerIndex, PublicPlayerState>
+  [PublicPlayerState | undefined, PublicPlayerState | undefined]
 >();
 const permittedActors = new WeakMap<PublicDuelState, PlayerIndex>();
+
+/** True when `state` is already an actor-filtered, 100% deep-frozen projection. */
+export function isPermittedState(state: PublicDuelState): boolean {
+  return permittedActors.has(state);
+}
+
+function freezeCardIfNeeded(value: PublicCard): PublicCard {
+  if (
+    Object.isFrozen(value) &&
+    Object.isFrozen(value.counters) &&
+    Object.isFrozen(value.overlayMaterials) &&
+    value.counters.every((c) => Object.isFrozen(c)) &&
+    value.overlayMaterials.every((m) => Object.isFrozen(m))
+  ) {
+    return value;
+  }
+  return Object.freeze({
+    ...value,
+    counters:
+      value.counters.length === 0
+        ? EMPTY_FROZEN_ARRAY
+        : Object.freeze(
+            value.counters.map((c) =>
+              Object.isFrozen(c) ? c : Object.freeze({ ...c }),
+            ),
+          ),
+    overlayMaterials:
+      value.overlayMaterials.length === 0
+        ? EMPTY_FROZEN_ARRAY
+        : Object.freeze(
+            value.overlayMaterials.map((m) =>
+              Object.isFrozen(m) ? m : Object.freeze({ ...m }),
+            ),
+          ),
+  });
+}
+
+function redactCard(value: PublicCard, own: boolean): PublicCard {
+  if (
+    own ||
+    ((value.code === undefined || value.faceUp) &&
+      value.overlayMaterials.every((m) => m.identityVisible))
+  ) {
+    return freezeCardIfNeeded(value);
+  }
+  const { code, ...rest } = value;
+  const counters =
+    value.counters.length === 0
+      ? EMPTY_FROZEN_ARRAY
+      : Object.isFrozen(value.counters) &&
+          value.counters.every((c) => Object.isFrozen(c))
+        ? value.counters
+        : Object.freeze(
+            value.counters.map((c) =>
+              Object.isFrozen(c) ? c : Object.freeze({ ...c }),
+            ),
+          );
+  const overlayMaterials =
+    value.overlayMaterials.length === 0
+      ? EMPTY_FROZEN_ARRAY
+      : Object.freeze(
+          value.overlayMaterials.map((material) => {
+            if (own || material.identityVisible) {
+              return Object.isFrozen(material)
+                ? material
+                : Object.freeze({ ...material });
+            }
+            return Object.freeze({
+              sequence: material.sequence,
+              identityVisible: material.identityVisible,
+              instanceId: `concealed-${value.instanceId}-${material.sequence}`,
+            });
+          }),
+        );
+  return Object.freeze({
+    ...rest,
+    ...(own || value.faceUp ? { ...(code === undefined ? {} : { code }) } : {}),
+    counters,
+    overlayMaterials,
+  }) as PublicCard;
+}
+
+function filterZone(
+  cards: readonly PublicCard[],
+  own: boolean,
+): readonly PublicCard[] {
+  if (cards.length === 0) return EMPTY_FROZEN_ARRAY;
+  let changed = !Object.isFrozen(cards);
+  let out: PublicCard[] | undefined;
+  for (let i = 0; i < cards.length; i += 1) {
+    const original = cards[i]!;
+    const mapped = redactCard(original, own);
+    if (mapped !== original) {
+      if (out === undefined) out = cards.slice(0, i);
+      out.push(mapped);
+      changed = true;
+    } else if (out !== undefined) {
+      out.push(mapped);
+    }
+  }
+  if (!changed) return cards;
+  return Object.freeze(out ?? [...cards]);
+}
+
+function filterExtraDeck(
+  cards: readonly PublicCard[],
+  own: boolean,
+): readonly PublicCard[] {
+  if (cards.length === 0) return EMPTY_FROZEN_ARRAY;
+  if (own) return filterZone(cards, true);
+  let changed = !Object.isFrozen(cards);
+  let out: PublicCard[] | undefined;
+  for (let i = 0; i < cards.length; i += 1) {
+    const original = cards[i]!;
+    if (!original.faceUp) {
+      if (out === undefined) out = cards.slice(0, i);
+      changed = true;
+      continue;
+    }
+    const mapped = redactCard(original, false);
+    if (mapped !== original) {
+      if (out === undefined) out = cards.slice(0, i);
+      out.push(mapped);
+      changed = true;
+    } else if (out !== undefined) {
+      out.push(mapped);
+    }
+  }
+  if (!changed) return cards;
+  if (out !== undefined && out.length === 0) return EMPTY_FROZEN_ARRAY;
+  return Object.freeze(out ?? [...cards]);
+}
+
+function filterChain(
+  chain: readonly PublicChainLink[],
+): readonly PublicChainLink[] {
+  if (chain.length === 0) return EMPTY_FROZEN_ARRAY;
+  let changed = !Object.isFrozen(chain);
+  let out: PublicChainLink[] | undefined;
+  for (let i = 0; i < chain.length; i += 1) {
+    const link = chain[i]!;
+    let mapped: PublicChainLink;
+    if (link.sourceIdentityVisible) {
+      const targetsFrozen =
+        link.targets === undefined ||
+        (Object.isFrozen(link.targets) &&
+          link.targets.every((t) => Object.isFrozen(t)));
+      mapped =
+        Object.isFrozen(link) && targetsFrozen
+          ? link
+          : Object.freeze({
+              ...link,
+              ...(link.targets === undefined
+                ? {}
+                : {
+                    targets:
+                      link.targets.length === 0
+                        ? EMPTY_FROZEN_ARRAY
+                        : Object.freeze(
+                            link.targets.map((t) =>
+                              Object.isFrozen(t) ? t : Object.freeze({ ...t }),
+                            ),
+                          ),
+                  }),
+            });
+    } else {
+      const rest = { ...link };
+      delete rest.sourceCard;
+      delete rest.sourceInstanceId;
+      delete rest.description;
+      mapped = Object.freeze({
+        ...rest,
+        label: "Concealed effect",
+        ...(rest.targets === undefined
+          ? {}
+          : {
+              targets:
+                rest.targets.length === 0
+                  ? EMPTY_FROZEN_ARRAY
+                  : Object.isFrozen(rest.targets) &&
+                      rest.targets.every((t) => Object.isFrozen(t))
+                    ? rest.targets
+                    : Object.freeze(
+                        rest.targets.map((t) =>
+                          Object.isFrozen(t) ? t : Object.freeze({ ...t }),
+                        ),
+                      ),
+            }),
+      });
+    }
+    if (mapped !== link) {
+      if (out === undefined) out = chain.slice(0, i);
+      out.push(mapped);
+      changed = true;
+    } else if (out !== undefined) {
+      out.push(mapped);
+    }
+  }
+  if (!changed) return chain;
+  return Object.freeze(out ?? [...chain]);
+}
 
 /** Removes UI-only concealed codes before observations cross the bot boundary. */
 export function permittedState(
@@ -36,70 +241,76 @@ export function permittedState(
 ): PublicDuelState {
   if (permittedActors.get(state) === actor) return state;
   const result = state;
-  function card(value: PublicCard, own: boolean): PublicCard {
-    if (
-      own ||
-      ((value.code === undefined || value.faceUp) &&
-        value.overlayMaterials.every((m) => m.identityVisible))
-    )
-      return value;
-    const { code, ...rest } = value;
-    return {
-      ...rest,
-      ...(own || value.faceUp
-        ? { ...(code === undefined ? {} : { code }) }
-        : {}),
-      overlayMaterials: value.overlayMaterials.map((material) => {
-        if (own || material.identityVisible) return material;
-        const hidden = {
-          sequence: material.sequence,
-          identityVisible: material.identityVisible,
-        };
-        return {
-          ...hidden,
-          instanceId: `concealed-${value.instanceId}-${material.sequence}`,
-        };
-      }),
-    } as PublicCard;
-  }
-  const permitted: PublicDuelState = {
-    ...result,
-    chain: result.chain.map((link) => {
-      if (link.sourceIdentityVisible) return link;
-      const rest = { ...link };
-      delete rest.sourceCard;
-      delete rest.sourceInstanceId;
-      delete rest.description;
-      return { ...rest, label: "Concealed effect" };
-    }),
-    players: result.players.map((player) => {
-      const cached = permittedPlayers.get(player)?.get(actor);
-      if (cached) return cached;
-      const filtered = {
-        ...player,
-        hand:
-          player.player === actor ? player.hand.map((c) => card(c, true)) : [],
-        deck: player.deck.map((c) => card(c, false)),
-        extraDeck: player.extraDeck
-          .filter((c) => player.player === actor || c.faceUp)
-          .map((c) => card(c, player.player === actor)),
-        monsters: player.monsters.map((c) => card(c, player.player === actor)),
-        spellsAndTraps: player.spellsAndTraps.map((c) =>
-          card(c, player.player === actor),
-        ),
-        graveyard: player.graveyard.map((c) => card(c, true)),
-        banished: player.banished.map((c) => card(c, player.player === actor)),
-      };
-      const cache =
-        permittedPlayers.get(player) ??
-        new Map<PlayerIndex, PublicPlayerState>();
-      cache.set(actor, filtered);
-      permittedPlayers.set(player, cache);
-      return Object.freeze(filtered);
-    }) as unknown as PublicDuelState["players"],
+  const filterPlayer = (player: PublicPlayerState): PublicPlayerState => {
+    const cache = permittedPlayers.get(player);
+    const cached = cache?.[actor];
+    if (cached !== undefined) return cached;
+    const own = player.player === actor;
+    const hand = own ? filterZone(player.hand, true) : EMPTY_FROZEN_ARRAY;
+    const deck = filterZone(player.deck, false);
+    const extraDeck = filterExtraDeck(player.extraDeck, own);
+    const monsters = filterZone(player.monsters, own);
+    const spellsAndTraps = filterZone(player.spellsAndTraps, own);
+    const graveyard = filterZone(player.graveyard, true);
+    const banished = filterZone(player.banished, own);
+    const filtered =
+      Object.isFrozen(player) &&
+      hand === player.hand &&
+      deck === player.deck &&
+      extraDeck === player.extraDeck &&
+      monsters === player.monsters &&
+      spellsAndTraps === player.spellsAndTraps &&
+      graveyard === player.graveyard &&
+      banished === player.banished
+        ? player
+        : Object.freeze({
+            ...player,
+            hand,
+            deck,
+            extraDeck,
+            monsters,
+            spellsAndTraps,
+            graveyard,
+            banished,
+          });
+    if (cache !== undefined) {
+      cache[actor] = filtered;
+    } else {
+      const tuple: [
+        PublicPlayerState | undefined,
+        PublicPlayerState | undefined,
+      ] = [undefined, undefined];
+      tuple[actor] = filtered;
+      permittedPlayers.set(player, tuple);
+    }
+    return filtered;
   };
+  const p0 = filterPlayer(result.players[0]);
+  const p1 = filterPlayer(result.players[1]);
+  const chain = filterChain(result.chain);
+  const layout = Object.isFrozen(result.layout)
+    ? result.layout
+    : Object.freeze({ ...result.layout });
+  const players =
+    Object.isFrozen(result.players) &&
+    p0 === result.players[0] &&
+    p1 === result.players[1]
+      ? result.players
+      : (Object.freeze([p0, p1]) as unknown as PublicDuelState["players"]);
+  const permitted: PublicDuelState =
+    Object.isFrozen(result) &&
+    layout === result.layout &&
+    chain === result.chain &&
+    players === result.players
+      ? result
+      : Object.freeze({
+          ...result,
+          layout,
+          chain,
+          players,
+        });
   permittedActors.set(permitted, actor);
-  return Object.freeze(permitted);
+  return permitted;
 }
 export class ActorObservation {
   readonly projector: DuelStateProjector;
@@ -143,19 +354,26 @@ export class ActorObservation {
       throw new Error(`Projection failed: ${update.reconciliationFailure}`);
     let observed: BotObservedEvent | undefined;
     if (!isPromptMessage(message.type)) {
-      const state = this.snapshot();
       if (this.#pendingEvents.length >= 100000)
         throw new Error(
           "observation_limit: pending event history exceeds limit",
         );
+      const extra = eventDetailsNeedsState(message)
+        ? eventDetails(message, this.snapshot(), this.actor)
+        : eventDetailsWithoutState(message, this.actor);
+      const details =
+        extra.length === 0
+          ? update.events.length === 0
+            ? EMPTY_FROZEN_ARRAY
+            : update.events
+          : update.events.length === 0
+            ? extra
+            : [...update.events, ...extra];
       observed = {
         event: observedEventName(message.type),
-        turn: state.turn,
-        phase: state.phase,
-        details: [
-          ...update.events,
-          ...eventDetails(message, state, this.actor),
-        ],
+        turn: this.projector.turn,
+        phase: this.projector.phase,
+        details,
       };
       this.#pendingEvents.push(observed);
     }
@@ -200,13 +418,14 @@ export class ActorObservation {
             }),
         );
       } else {
-        const state = this.projector.snapshot();
-        const player = state.players[request.controller];
-        const cards =
-          request.location === EngineLocation.MONSTER
-            ? player.monsters
-            : player.spellsAndTraps;
-        if (!cards.some((c) => c.sequence === request.sequence)) continue;
+        if (
+          !this.projector.hasFieldCard(
+            request.controller,
+            request.location,
+            request.sequence,
+          )
+        )
+          continue;
         const materials = request.type === "overlayMaterials";
         const queried = this.session.queryCard({
           controller: request.controller,

@@ -8,5 +8,6 @@ export function createGeneralistBotPolicy(
 ) {
   return botAsOpponentPolicy(
     createGeneralistBotModule(dependencies).create({}),
+    false,
   );
 }

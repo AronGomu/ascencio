@@ -6,6 +6,8 @@ import {
   type ReplaySpec,
 } from "./decision-replay.ts";
 import { bindPromptInstances } from "../../src/battle/worker/bot/prompt-instances.ts";
+import { cloneDecisionInput } from "../../src/battle/worker/bot/bot-as-opponent-policy.ts";
+import { cloneSideboardInput } from "../../src/battle/worker/bot/bot-match.ts";
 /** Real-engine bot host. Callers own scheduling, persistence and results. */
 import { createInterface } from "node:readline";
 import { readFile } from "node:fs/promises";
@@ -409,11 +411,14 @@ async function game(command: Command) {
         }
         // External takeover policies always receive a cloned observation.
         const takeoverActor = command.replay?.actor === "a" ? 0 : 1;
+        const botModule = artifacts[command.bot_order[actor]]!.module;
         const trusted =
-          artifacts[command.bot_order[actor]]!.module === "builtin:basic" &&
+          (botModule === "builtin:basic" ||
+            botModule === "builtin:generalist" ||
+            botModule === "builtin:random") &&
           !(replay?.reached && command.bot_order[actor] === takeoverActor);
         const calculated = await bots[actor]!.decide(
-          trusted ? input : structuredClone(input),
+          trusted ? input : cloneDecisionInput(input),
         );
         const decision = recorded ?? calculated;
         const duration = performance.now() - botStart;
@@ -627,10 +632,10 @@ export async function executeHostCommand(
           });
           const start = performance.now();
           const decision = await bot.sideboard(
-            structuredClone({
-              deck: command.decks[actor]!,
-              preSideGames: command.histories[actor]!,
-            }),
+            cloneSideboardInput(
+              command.decks[actor]!,
+              command.histories[actor]!,
+            ),
           );
           durations.push(performance.now() - start);
           decisions.push(structuredClone(decision));

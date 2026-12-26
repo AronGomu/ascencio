@@ -1,7 +1,7 @@
 //! Session-scoped HTTP resources backed by verified startup buffers and media capabilities.
 use super::{
-    cancelled, media_revision, read_media, serve_startup_transfer, session, StartupState,
-    TransferKind,
+    cancelled, media_revision, read_media_with_revision, serve_startup_transfer, session,
+    StartupState, TransferKind,
 };
 use tauri::http::{header, HeaderValue, Method, Request, Response, StatusCode};
 use tauri::{AppHandle, Manager};
@@ -134,6 +134,37 @@ fn allowed_origin(
     }
 }
 
+fn set_etag(reply: &mut Response<Vec<u8>>, revision: &str) {
+    if revision
+        .bytes()
+        .any(|byte| byte == b'"' || byte < 0x20 || byte == 0x7f)
+    {
+        return;
+    }
+    if let Ok(value) = HeaderValue::from_str(&format!("\"{revision}\"")) {
+        reply.headers_mut().insert(header::ETAG, value);
+    }
+}
+
+fn etag_matches(header_value: &HeaderValue, revision: &str) -> bool {
+    let Ok(raw) = header_value.to_str() else {
+        return false;
+    };
+    let trimmed = raw.trim();
+    if trimmed == "*" {
+        return true;
+    }
+    trimmed.split(',').any(|candidate| {
+        let candidate = candidate.trim();
+        let candidate = candidate.strip_prefix("W/").unwrap_or(candidate);
+        let unquoted = candidate
+            .strip_prefix('"')
+            .and_then(|value| value.strip_suffix('"'))
+            .unwrap_or(candidate);
+        unquoted == revision
+    })
+}
+
 pub(crate) fn respond(
     handle: &AppHandle,
     webview_label: &str,
@@ -150,11 +181,37 @@ pub(crate) fn respond(
             );
         }
     };
+    if request.method() == Method::OPTIONS {
+        if let Some(origin) = origin {
+            let mut reply = Response::new(Vec::new());
+            *reply.status_mut() = StatusCode::NO_CONTENT;
+            let headers = reply.headers_mut();
+            headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+            headers.insert(
+                header::ACCESS_CONTROL_ALLOW_METHODS,
+                HeaderValue::from_static("GET, HEAD, OPTIONS"),
+            );
+            headers.insert(
+                header::ACCESS_CONTROL_ALLOW_HEADERS,
+                HeaderValue::from_static("If-None-Match"),
+            );
+            headers.insert(
+                header::ACCESS_CONTROL_MAX_AGE,
+                HeaderValue::from_static("86400"),
+            );
+            headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            headers.insert(header::VARY, HeaderValue::from_static("Origin"));
+            return reply;
+        }
+    }
     let mut reply = respond_resource(&handle.state::<StartupState>(), request);
     if let Some(origin) = origin {
-        reply
-            .headers_mut()
-            .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+        let headers = reply.headers_mut();
+        headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+        headers.insert(
+            header::ACCESS_CONTROL_EXPOSE_HEADERS,
+            HeaderValue::from_static("ETag"),
+        );
     }
     reply
 }
@@ -210,17 +267,43 @@ fn respond_resource(state: &StartupState, request: Request<Vec<u8>>) -> Response
                     return error(StatusCode::NOT_FOUND);
                 };
                 if head {
-                    if media_revision(&item).is_none() {
-                        return error(StatusCode::NOT_FOUND);
-                    }
-                    let mut reply = response(StatusCode::OK, &item.mime, Vec::new(), true);
-                    reply.headers_mut().remove(header::CONTENT_LENGTH);
-                    reply
-                } else {
-                    let Ok(bytes) = read_media(&item) else {
+                    let Some(rev) = media_revision(&item) else {
                         return error(StatusCode::NOT_FOUND);
                     };
-                    response(StatusCode::OK, &item.mime, bytes, false)
+                    let mut reply = response(StatusCode::OK, &item.mime, Vec::new(), true);
+                    reply.headers_mut().remove(header::CONTENT_LENGTH);
+                    set_etag(&mut reply, &rev);
+                    reply
+                } else if let Some(if_none_match) = request.headers().get(header::IF_NONE_MATCH) {
+                    let Some(rev) = media_revision(&item) else {
+                        return error(StatusCode::NOT_FOUND);
+                    };
+                    if etag_matches(if_none_match, &rev) {
+                        let mut reply =
+                            response(StatusCode::NOT_MODIFIED, &item.mime, Vec::new(), true);
+                        reply.headers_mut().remove(header::CONTENT_TYPE);
+                        reply.headers_mut().remove(header::CONTENT_LENGTH);
+                        set_etag(&mut reply, &rev);
+                        reply
+                    } else {
+                        let Ok((bytes, rev)) = read_media_with_revision(&item) else {
+                            return error(StatusCode::NOT_FOUND);
+                        };
+                        let mut reply = response(StatusCode::OK, &item.mime, bytes, false);
+                        if let Some(rev) = rev {
+                            set_etag(&mut reply, &rev);
+                        }
+                        reply
+                    }
+                } else {
+                    let Ok((bytes, rev)) = read_media_with_revision(&item) else {
+                        return error(StatusCode::NOT_FOUND);
+                    };
+                    let mut reply = response(StatusCode::OK, &item.mime, bytes, false);
+                    if let Some(rev) = rev {
+                        set_etag(&mut reply, &rev);
+                    }
+                    reply
                 }
             }
         }
@@ -229,4 +312,162 @@ fn respond_resource(state: &StartupState, request: Request<Vec<u8>>) -> Response
         return error(StatusCode::GONE);
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::native_startup::{Data, Mapping, Session};
+    use std::{
+        collections::HashMap,
+        fs,
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc, Mutex,
+        },
+    };
+
+    fn hex_encode(value: &str) -> String {
+        value.bytes().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn setup_state(root: &std::path::Path, logical: &str, relative: &str) -> (StartupState, String) {
+        let token = uuid::Uuid::new_v4().to_string();
+        let mut media = super::super::MediaStore::default();
+        media.insert_pack_mappings(
+            "card-library",
+            root,
+            vec![Mapping {
+                id: logical.into(),
+                path: relative.into(),
+                mime: "image/jpeg".into(),
+            }],
+        );
+        let session = Arc::new(Session {
+            id: token.clone(),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            data: Mutex::new(Data {
+                media,
+                ..Data::default()
+            }),
+        });
+        (StartupState(Mutex::new(Some(session))), token)
+    }
+
+    #[test]
+    fn media_endpoint_sets_etag_and_honors_if_none_match_304() {
+        let root =
+            std::env::temp_dir().join(format!("ascencio-res-etag-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("card.jpg"), b"\xff\xd8first-bytes\xff\xd9").unwrap();
+        let logical = "cards/full/1.jpg";
+        let (state, token) = setup_state(&root, logical, "card.jpg");
+        let uri = format!(
+            "/game-content/{token}/media/card-library/{}",
+            hex_encode(logical)
+        );
+
+        // 1. Initial GET returns 200 OK with body and ETag.
+        let req = Request::builder().method(Method::GET).uri(&uri).body(Vec::new()).unwrap();
+        let res = respond_resource(&state, req);
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.body(), b"\xff\xd8first-bytes\xff\xd9");
+        let etag = res
+            .headers()
+            .get(header::ETAG)
+            .expect("ETag present")
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert!(etag.starts_with('"') && etag.ends_with('"'));
+
+        // 2. Conditional GET with matching If-None-Match returns 304 Not Modified and empty body.
+        let req304 = Request::builder()
+            .method(Method::GET)
+            .uri(&uri)
+            .header(header::IF_NONE_MATCH, &etag)
+            .body(Vec::new())
+            .unwrap();
+        let res304 = respond_resource(&state, req304);
+        assert_eq!(res304.status(), StatusCode::NOT_MODIFIED);
+        assert!(res304.body().is_empty());
+        assert_eq!(res304.headers().get(header::ETAG).unwrap(), etag.as_str());
+
+        // 3. Weak ETag and comma-separated If-None-Match also match.
+        let req_weak = Request::builder()
+            .method(Method::GET)
+            .uri(&uri)
+            .header(header::IF_NONE_MATCH, format!("\"other\", W/{etag}"))
+            .body(Vec::new())
+            .unwrap();
+        assert_eq!(respond_resource(&state, req_weak).status(), StatusCode::NOT_MODIFIED);
+
+        // 4. Stale If-None-Match returns 200 OK with bytes.
+        let req_stale = Request::builder()
+            .method(Method::GET)
+            .uri(&uri)
+            .header(header::IF_NONE_MATCH, "\"stale-rev\"")
+            .body(Vec::new())
+            .unwrap();
+        let res_stale = respond_resource(&state, req_stale);
+        assert_eq!(res_stale.status(), StatusCode::OK);
+        assert_eq!(res_stale.body(), b"\xff\xd8first-bytes\xff\xd9");
+
+        // 5. File rewrite invalidates old ETag -> 200 OK with new bytes and new ETag.
+        fs::write(root.join("card.jpg"), b"\xff\xd8updated-longer-bytes\xff\xd9").unwrap();
+        let req_updated = Request::builder()
+            .method(Method::GET)
+            .uri(&uri)
+            .header(header::IF_NONE_MATCH, &etag)
+            .body(Vec::new())
+            .unwrap();
+        let res_updated = respond_resource(&state, req_updated);
+        assert_eq!(res_updated.status(), StatusCode::OK);
+        assert_eq!(res_updated.body(), b"\xff\xd8updated-longer-bytes\xff\xd9");
+        let new_etag = res_updated
+            .headers()
+            .get(header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert_ne!(new_etag, etag);
+
+        // 6. HEAD returns 200 OK, empty body, and matching ETag.
+        let req_head = Request::builder().method(Method::HEAD).uri(&uri).body(Vec::new()).unwrap();
+        let res_head = respond_resource(&state, req_head);
+        assert_eq!(res_head.status(), StatusCode::OK);
+        assert!(res_head.body().is_empty());
+        assert_eq!(res_head.headers().get(header::ETAG).unwrap(), new_etag.as_str());
+
+        // 7. Deleted file returns 404 even when If-None-Match is sent.
+        fs::remove_file(root.join("card.jpg")).unwrap();
+        let req_deleted = Request::builder()
+            .method(Method::GET)
+            .uri(&uri)
+            .header(header::IF_NONE_MATCH, &new_etag)
+            .body(Vec::new())
+            .unwrap();
+        assert_eq!(respond_resource(&state, req_deleted).status(), StatusCode::NOT_FOUND);
+
+        // 8. Cancelled session returns 410 GONE even for matching conditional GET.
+        fs::write(root.join("card.jpg"), b"restored").unwrap();
+        state
+            .0
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .cancelled
+            .store(true, Ordering::Release);
+        let req_gone = Request::builder()
+            .method(Method::GET)
+            .uri(&uri)
+            .header(header::IF_NONE_MATCH, "*")
+            .body(Vec::new())
+            .unwrap();
+        assert_eq!(respond_resource(&state, req_gone).status(), StatusCode::GONE);
+
+        fs::remove_dir_all(root).unwrap();
+    }
 }

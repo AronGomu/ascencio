@@ -5,6 +5,7 @@ import type { QueryMap } from "../contracts/storage-client.ts";
 
 const DEFAULT_MAX_RETRIES = 3;
 const DEFAULT_BASE_RETRY_DELAY_MS = 50;
+const MAX_MEDIA_BYTES = 64 * 1024 * 1024;
 const textEncoder = new TextEncoder();
 
 export interface GameContentReaderOptions {
@@ -12,6 +13,15 @@ export interface GameContentReaderOptions {
   readonly baseRetryDelayMs?: number;
   readonly fetch?: typeof fetch;
 }
+
+export type MediaReadResponse =
+  | { readonly kind: "not-modified"; readonly revision: string }
+  | {
+      readonly kind: "asset";
+      readonly asset: NonNullable<QueryMap["asset"]>;
+      readonly revision: string | null;
+    }
+  | { readonly kind: "missing" };
 
 class NonRetryableTransferError extends Error {
   constructor(message: string) {
@@ -38,6 +48,14 @@ function waitWithAbort(delayMs: number, signal: AbortSignal): Promise<void> {
     }, delayMs);
     signal.addEventListener("abort", onAbort, { once: true });
   });
+}
+
+function parseEtag(value: string | null): string | null {
+  if (!value) return null;
+  const trimmed = value.trim().replace(/^W\//, "");
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"'))
+    return trimmed.slice(1, -1);
+  return trimmed || null;
 }
 
 /** One bounded byte transport for Vite and the native content protocol. */
@@ -71,12 +89,7 @@ export class GameContentReader {
     signal: AbortSignal,
     maximum: number,
   ): Promise<Uint8Array> {
-    if (
-      !/^[a-zA-Z0-9_/-]+(?:\.[a-z]+)?$/.test(path) ||
-      path.startsWith("/") ||
-      path.split("/").some((part) => !part || part === ".." || part === ".")
-    )
-      throw new Error("CONTENT_PATH_INVALID");
+    this.#assertValidPath(path);
     const url = new URL(path, this.#base);
     let lastError: unknown;
     for (let attempt = 0; attempt <= this.#maxRetries; attempt += 1) {
@@ -113,6 +126,103 @@ export class GameContentReader {
         ? new Error(message)
         : new NonRetryableTransferError(message);
     }
+    return this.#readBody(response, path, signal, maximum);
+  }
+
+  async json(
+    path: string,
+    signal: AbortSignal,
+    maximum: number,
+  ): Promise<unknown> {
+    const bytes = await this.read(path, signal, maximum);
+    return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+  }
+
+  async media(
+    packageId: PackageId,
+    mapping: MediaMapping,
+    signal: AbortSignal,
+  ): Promise<QueryMap["asset"]> {
+    try {
+      const bytes = await this.read(
+        this.#mediaPath("media", packageId, mapping),
+        signal,
+        MAX_MEDIA_BYTES,
+      );
+      return { mime: mapping.mime, bytes };
+    } catch (error) {
+      if (signal.aborted) throw error;
+      return null;
+    }
+  }
+
+  async readMedia(
+    packageId: PackageId,
+    mapping: MediaMapping,
+    signal: AbortSignal,
+    ifNoneMatch?: string | null,
+  ): Promise<MediaReadResponse> {
+    const path = this.#mediaPath("media", packageId, mapping);
+    this.#assertValidPath(path);
+    const init: RequestInit = {
+      signal,
+      cache: "no-store",
+      credentials: "omit",
+    };
+    if (ifNoneMatch) init.headers = { "If-None-Match": `"${ifNoneMatch}"` };
+    const response = await this.#fetch(new URL(path, this.#base), init);
+    if (response.status === 304) {
+      await response.body?.cancel().catch(() => {});
+      return {
+        kind: "not-modified",
+        revision: parseEtag(response.headers.get("etag")) ?? ifNoneMatch ?? "",
+      };
+    }
+    if (response.status === 404) {
+      await response.body?.cancel().catch(() => {});
+      return { kind: "missing" };
+    }
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      throw new Error(`CONTENT_HTTP_${response.status}: ${path}`);
+    }
+    const bytes = await this.#readBody(response, path, signal, MAX_MEDIA_BYTES);
+    return {
+      kind: "asset",
+      asset: { mime: mapping.mime, bytes },
+      revision: parseEtag(response.headers.get("etag")),
+    };
+  }
+
+  async revision(
+    packageId: PackageId,
+    mapping: MediaMapping,
+    signal: AbortSignal,
+  ): Promise<string | null> {
+    const value = await this.json(
+      this.#mediaPath("revision", packageId, mapping),
+      signal,
+      4096,
+    );
+    if (value === null || typeof value === "string") return value;
+    throw new Error("MEDIA_REVISION_INVALID");
+  }
+
+  #assertValidPath(path: string): void {
+    if (
+      !/^[a-zA-Z0-9_/-]+(?:\.[a-z]+)?$/.test(path) ||
+      path.startsWith("/") ||
+      path.split("/").some((part) => !part || part === ".." || part === ".")
+    )
+      throw new Error("CONTENT_PATH_INVALID");
+  }
+
+  async #readBody(
+    response: Response,
+    path: string,
+    signal: AbortSignal,
+    maximum: number,
+  ): Promise<Uint8Array> {
     const declared = response.headers.get("content-length");
     if (
       declared !== null &&
@@ -163,6 +273,15 @@ export class GameContentReader {
     if (exactLength !== null && total < exactLength)
       throw new Error(`CONTENT_TRUNCATED: ${path}`);
     if (target !== null && total === exactLength) return target;
+    if (chunks !== null && chunks.length === 1) {
+      const single = chunks[0]!;
+      if (
+        single.byteOffset === 0 &&
+        single.byteLength === single.buffer.byteLength &&
+        single.buffer instanceof ArrayBuffer
+      )
+        return single;
+    }
     const bytes = new Uint8Array(total);
     let offset = 0;
     for (const chunk of chunks ?? []) {
@@ -170,47 +289,6 @@ export class GameContentReader {
       offset += chunk.byteLength;
     }
     return bytes;
-  }
-
-  async json(
-    path: string,
-    signal: AbortSignal,
-    maximum: number,
-  ): Promise<unknown> {
-    const bytes = await this.read(path, signal, maximum);
-    return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
-  }
-
-  async media(
-    packageId: PackageId,
-    mapping: MediaMapping,
-    signal: AbortSignal,
-  ): Promise<QueryMap["asset"]> {
-    try {
-      const bytes = await this.read(
-        this.#mediaPath("media", packageId, mapping),
-        signal,
-        64 * 1024 * 1024,
-      );
-      return { mime: mapping.mime, bytes };
-    } catch (error) {
-      if (signal.aborted) throw error;
-      return null;
-    }
-  }
-
-  async revision(
-    packageId: PackageId,
-    mapping: MediaMapping,
-    signal: AbortSignal,
-  ): Promise<string | null> {
-    const value = await this.json(
-      this.#mediaPath("revision", packageId, mapping),
-      signal,
-      4096,
-    );
-    if (value === null || typeof value === "string") return value;
-    throw new Error("MEDIA_REVISION_INVALID");
   }
 
   #mediaPath(

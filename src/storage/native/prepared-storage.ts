@@ -209,6 +209,17 @@ async function prepare(
     }
     const listeners = new Set<(warning: MediaWarning) => void>();
     const warnings = new Set<string>();
+    const warnMedia = (
+      packageId: (typeof snapshots)[number]["manifest"]["packageId"],
+      path: string,
+    ) => {
+      const key = `${packageId}:${path}`;
+      if (warnings.size < 256 && !warnings.has(key)) {
+        warnings.add(key);
+        for (const listener of listeners)
+          listener({ packageId, path, reason: "unreadable" });
+      }
+    };
     progress({
       sessionId,
       phase: "domain-projections",
@@ -226,12 +237,7 @@ async function prepare(
           throw new Error("MEDIA_UNREADABLE");
         } catch (error) {
           if (accessSignal.aborted) throw error;
-          const key = `${packageId}:${mapping.id}`;
-          if (warnings.size < 256 && !warnings.has(key)) {
-            warnings.add(key);
-            for (const listener of listeners)
-              listener({ packageId, path: mapping.id, reason: "unreadable" });
-          }
+          warnMedia(packageId, mapping.id);
           return null;
         }
       },
@@ -245,6 +251,18 @@ async function prepare(
         );
         accessSignal.throwIfAborted();
         return revision;
+      },
+      async (packageId, mapping, accessSignal, ifNoneMatch) => {
+        accessSignal.throwIfAborted();
+        const result = await reader.readMedia(
+          packageId,
+          mapping,
+          accessSignal,
+          ifNoneMatch,
+        );
+        accessSignal.throwIfAborted();
+        if (result.kind === "missing") warnMedia(packageId, mapping.id);
+        return result;
       },
     );
     progress({
@@ -314,6 +332,10 @@ async function prepare(
           closed
             ? Promise.resolve(null)
             : content.mediaRevision!(request, accessSignal),
+        readMedia: (request, accessSignal, ifNoneMatch) =>
+          closed
+            ? Promise.resolve({ kind: "missing" as const })
+            : content.readMedia!(request, accessSignal, ifNoneMatch),
         query: (request, querySignal) =>
           closed
             ? Promise.resolve(unavailable())

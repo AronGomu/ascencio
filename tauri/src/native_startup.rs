@@ -108,7 +108,12 @@ impl MediaStore {
         idx
     }
 
-    fn insert_pack_mappings(&mut self, package_id: &str, root: &Path, mappings: Vec<Mapping>) {
+    pub(super) fn insert_pack_mappings(
+        &mut self,
+        package_id: &str,
+        root: &Path,
+        mappings: Vec<Mapping>,
+    ) {
         if mappings.is_empty() {
             return;
         }
@@ -1339,46 +1344,20 @@ pub(crate) async fn native_live_media_read(
     .await
     .map_err(|e| e.to_string())?
 }
-pub(super) fn read_media(media: &ResolvedMedia) -> Result<Vec<u8>, String> {
-    if !safe_path(&media.path) || media.mime.len() > 256 {
-        return Err("MEDIA_PATH_REFUSED".into());
-    }
-    let _metadata = native_io_trace::start(Category::Media, Operation::Metadata, "live-media");
-    let file = crate::scoped_files::open(&media.root, &media.path)?;
-    let metadata = file.metadata().map_err(|e| e.to_string())?;
-    if !metadata.is_file() || metadata.len() > MAX_MEDIA {
-        return Err("MEDIA_TOO_LARGE".into());
-    }
-    drop(_metadata);
-    let mut span = native_io_trace::start(Category::Media, Operation::Read, "live-media");
-    let mut bytes = Vec::new();
-    file.take(MAX_MEDIA + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
-    if bytes.len() as u64 > MAX_MEDIA {
-        return Err("MEDIA_TOO_LARGE".into());
-    }
-    if let Some(span) = &mut span {
-        span.bytes(bytes.len() as u64);
-    }
-    Ok(bytes)
+fn format_revision(
+    len: u64,
+    modified: std::time::SystemTime,
+    identity: String,
+) -> Option<String> {
+    let modified = modified.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some(format!("{len}:{}:{identity}", modified.as_nanos()))
 }
 
-pub(super) fn media_revision(media: &ResolvedMedia) -> Option<String> {
-    if !safe_path(&media.path) {
-        return None;
-    }
-    let _span = native_io_trace::start(Category::Media, Operation::Metadata, "live-media-revision");
-    let file = crate::scoped_files::open(&media.root, &media.path).ok()?;
-    let metadata = file.metadata().ok()?;
+fn revision_from_std_metadata(metadata: &std::fs::Metadata) -> Option<String> {
     if !metadata.is_file() || metadata.len() > MAX_MEDIA {
         return None;
     }
-    let modified = metadata
-        .modified()
-        .ok()?
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()?;
+    let modified = metadata.modified().ok()?;
     #[cfg(unix)]
     let identity = {
         use std::os::unix::fs::MetadataExt;
@@ -1392,12 +1371,88 @@ pub(super) fn media_revision(media: &ResolvedMedia) -> Option<String> {
     };
     #[cfg(not(unix))]
     let identity = format!("{:?}", metadata.created().ok());
-    Some(format!(
-        "{}:{}:{}",
-        metadata.len(),
-        modified.as_nanos(),
-        identity
-    ))
+    format_revision(metadata.len(), modified, identity)
+}
+
+fn revision_from_cap_metadata(metadata: &cap_std::fs::Metadata) -> Option<String> {
+    if !metadata.is_file() || metadata.len() > MAX_MEDIA {
+        return None;
+    }
+    let modified = metadata.modified().ok()?.into_std();
+    #[cfg(unix)]
+    let identity = {
+        use cap_std::fs::MetadataExt;
+        format!(
+            "{}:{}:{}:{}",
+            metadata.dev(),
+            metadata.ino(),
+            metadata.ctime(),
+            metadata.ctime_nsec()
+        )
+    };
+    #[cfg(not(unix))]
+    let identity = format!("{:?}", metadata.created().ok().map(|t| t.into_std()));
+    format_revision(metadata.len(), modified, identity)
+}
+
+pub(super) fn read_media_with_revision(
+    media: &ResolvedMedia,
+) -> Result<(Vec<u8>, Option<String>), String> {
+    if !safe_path(&media.path) || media.mime.len() > 256 {
+        return Err("MEDIA_PATH_REFUSED".into());
+    }
+    for attempt in 0..2 {
+        let _metadata = native_io_trace::start(Category::Media, Operation::Metadata, "live-media");
+        let file = crate::scoped_files::open(&media.root, &media.path)?;
+        let metadata = file.metadata().map_err(|e| e.to_string())?;
+        if !metadata.is_file() || metadata.len() > MAX_MEDIA {
+            return Err("MEDIA_TOO_LARGE".into());
+        }
+        let rev_before = revision_from_std_metadata(&metadata);
+        let capacity = (metadata.len() as usize)
+            .saturating_add(32)
+            .min(MAX_MEDIA as usize + 1);
+        drop(_metadata);
+        let mut span = native_io_trace::start(Category::Media, Operation::Read, "live-media");
+        let mut bytes = Vec::with_capacity(capacity);
+        let mut handle = file.take(MAX_MEDIA + 1);
+        handle
+            .read_to_end(&mut bytes)
+            .map_err(|e| e.to_string())?;
+        if bytes.len() as u64 > MAX_MEDIA {
+            return Err("MEDIA_TOO_LARGE".into());
+        }
+        if let Some(span) = &mut span {
+            span.bytes(bytes.len() as u64);
+        }
+        drop(span);
+        let file = handle.into_inner();
+        let rev_after = file
+            .metadata()
+            .ok()
+            .and_then(|meta| revision_from_std_metadata(&meta));
+        if rev_before == rev_after {
+            return Ok((bytes, rev_after));
+        }
+        if attempt == 1 {
+            return Err("MEDIA_CHANGED".into());
+        }
+    }
+    Err("MEDIA_CHANGED".into())
+}
+
+pub(super) fn read_media(media: &ResolvedMedia) -> Result<Vec<u8>, String> {
+    read_media_with_revision(media).map(|(bytes, _)| bytes)
+}
+
+pub(super) fn media_revision(media: &ResolvedMedia) -> Option<String> {
+    if !safe_path(&media.path) {
+        return None;
+    }
+    let _span = native_io_trace::start(Category::Media, Operation::Metadata, "live-media-revision");
+    let dir = cap_std::fs::Dir::open_ambient_dir(&media.root, cap_std::ambient_authority()).ok()?;
+    let metadata = dir.metadata(&*media.path).ok()?;
+    revision_from_cap_metadata(&metadata)
 }
 #[tauri::command]
 pub(crate) async fn native_live_media_revision(
@@ -1670,6 +1725,48 @@ mod tests {
             serve_startup_transfer(&session, TransferKind::Metadata, false).unwrap_err(),
             StatusCode::GONE
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn media_revision_matches_read_media_and_refuses_symlink_escape() {
+        let root =
+            std::env::temp_dir().join(format!("ascencio-media-rev-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let resolved = ResolvedMedia {
+            root: Arc::<Path>::from(root.as_path()),
+            path: "card.jpg".into(),
+            mime: Arc::<str>::from("image/jpeg"),
+        };
+        assert_eq!(media_revision(&resolved), None);
+        fs::write(root.join("card.jpg"), b"initial-jpeg-bytes").unwrap();
+        let rev1 = media_revision(&resolved).expect("revision present");
+        let (bytes1, read_rev1) = read_media_with_revision(&resolved).unwrap();
+        assert_eq!(bytes1, b"initial-jpeg-bytes");
+        assert_eq!(read_rev1.as_deref(), Some(rev1.as_str()));
+
+        // Rewriting with different length/contents changes the revision and preserves parity.
+        fs::write(root.join("card.jpg"), b"updated-longer-jpeg-bytes").unwrap();
+        let rev2 = media_revision(&resolved).expect("updated revision present");
+        let (bytes2, read_rev2) = read_media_with_revision(&resolved).unwrap();
+        assert_eq!(bytes2, b"updated-longer-jpeg-bytes");
+        assert_eq!(read_rev2.as_deref(), Some(rev2.as_str()));
+        assert_ne!(rev1, rev2);
+
+        #[cfg(unix)]
+        {
+            let outside = std::env::temp_dir()
+                .join(format!("ascencio-outside-{}", uuid::Uuid::new_v4()));
+            fs::write(&outside, b"secret").unwrap();
+            std::os::unix::fs::symlink(&outside, root.join("escape.jpg")).unwrap();
+            let escaped = ResolvedMedia {
+                root: Arc::<Path>::from(root.as_path()),
+                path: "escape.jpg".into(),
+                mime: Arc::<str>::from("image/jpeg"),
+            };
+            assert_eq!(media_revision(&escaped), None);
+            assert!(read_media_with_revision(&escaped).is_err());
+            let _ = fs::remove_file(outside);
+        }
         fs::remove_dir_all(root).unwrap();
     }
 }

@@ -151,6 +151,19 @@ export interface ContentQueries {
     request: Extract<DirectContentQuery, { kind: "asset" | "set-image" }>,
     signal: AbortSignal,
   ): Promise<string | null>;
+  readMedia?(
+    request: Extract<DirectContentQuery, { kind: "asset" | "set-image" }>,
+    signal: AbortSignal,
+    ifNoneMatch?: string | null,
+  ): Promise<
+    | { readonly kind: "not-modified"; readonly revision: string }
+    | {
+        readonly kind: "asset";
+        readonly asset: NonNullable<QueryMap["asset"]>;
+        readonly revision: string | null;
+      }
+    | { readonly kind: "missing" }
+  >;
   query<Q extends ContentQuery>(
     request: Q,
     signal: AbortSignal,

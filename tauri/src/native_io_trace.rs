@@ -292,10 +292,13 @@ pub(crate) fn native_io_trace_maintenance() {
 }
 #[tauri::command]
 pub(crate) fn native_io_trace_ready(handle: tauri::AppHandle) {
+    use tauri::Manager;
+    if let Some(state) = handle.try_state::<crate::native_startup::StartupState>() {
+        crate::native_startup::release_startup_transfers(&state);
+    }
     mark_ready();
     let snapshot = trace().snapshot();
     if snapshot.enabled {
-        use tauri::Manager;
         if let Ok(folder) = handle.path().app_log_dir() {
             let file = folder.join(format!(
                 "ascencio-startup-{}-io-ready.json",

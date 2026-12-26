@@ -41,3 +41,7 @@ rusqlite = { version = "0.32", features = ["bundled", "blob"] }
 # Startup hashes multi-GB content packages even in development.
 [profile.dev.package.sha2]
 opt-level = 3
+
+# Startup parses large critical snapshots even in development.
+[profile.dev.package.serde_json]
+opt-level = 3

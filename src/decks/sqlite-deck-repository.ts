@@ -16,6 +16,7 @@ import type {
 } from "./deck-contracts.ts";
 import { deckId } from "./deck-contracts.ts";
 import { isDeckAutosaveRecord, isStoredDeck } from "./contracts/index.ts";
+import { isStoredDeckWithValidDeck } from "./contracts/stored-deck-validation.ts";
 import type { DeckRepository } from "./deck-repository.ts";
 import {
   DeckRevisionConflictError,
@@ -30,19 +31,56 @@ const DEFAULT_DECK_KEY = "defaultDeck";
 // Share the whole read/write operation across repositories using this store.
 const mutationTails = new WeakMap<UserDataStore, Promise<void>>();
 
+interface PendingAutosaveBatch {
+  readonly saved: DeckAutosaveRecord;
+  claimed: boolean;
+  readonly settled: PromiseWithResolvers<void>;
+}
+
+// Coalesce an unstarted appendAutosave followed synchronously by save() into one store commit.
+const pendingAutosaves = new WeakMap<UserDataStore, PendingAutosaveBatch>();
+
 export function createSqliteDeckRepository(
   store: UserDataStore,
 ): DeckRepository {
   return {
     async list() {
-      const records = requireResult(
-        "Unable to list decks",
-        await store.listUser("decks"),
-      );
+      let decks: DeckRecord[];
+      if (store.listUserProjected) {
+        const projected = requireResult(
+          "Unable to list decks",
+          await store.listUserProjected("decks", (record) => {
+            const deck = tryStoredDeckSummary(record);
+            return deck === null ? null : cloneDeckRecord(deck);
+          }),
+        );
+        decks = [];
+        for (let i = 0; i < projected.length; i += 1) {
+          const item = projected[i];
+          if (item === null || item === undefined)
+            throw new DeckStorageError("Stored deck record is invalid");
+          decks.push(item);
+        }
+      } else {
+        const records = requireResult(
+          "Unable to list decks",
+          await store.listUser("decks"),
+        );
+        decks = records.map((record) => {
+          const deck = tryStoredDeckSummary(record);
+          if (deck === null)
+            throw new DeckStorageError("Stored deck record is invalid");
+          return Object.freeze(deck);
+        });
+      }
       return Object.freeze(
-        records
-          .map((record) => storedDeck(record).deck)
-          .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt)),
+        decks.sort((left, right) =>
+          right.updatedAt < left.updatedAt
+            ? -1
+            : right.updatedAt > left.updatedAt
+              ? 1
+              : 0,
+        ),
       );
     },
 
@@ -65,41 +103,111 @@ export function createSqliteDeckRepository(
     async save(expectedRevision, deck, history) {
       const deckSnapshot = snapshot(deck);
       const historySnapshot = snapshot(history);
-      return serializeDeckMutation(store, async () => {
-        const current = requireResult(
-          "Unable to save deck",
-          await store.readUser("decks", deckSnapshot.id),
-        );
-        if (current === null || current.revision !== expectedRevision)
-          throw new DeckRevisionConflictError(current?.revision ?? null);
-        const currentDeck = storedDeck(current).deck;
-        const next = prepareStoredDeck(
-          {
-            ...deckSnapshot,
-            revision: expectedRevision + 1,
-            updatedAt: latestTimestamp(currentDeck.updatedAt, new Date()),
-          },
-          historySnapshot,
-        );
-        const result = await store.writeUser([
-          {
-            kind: "put",
-            namespace: "decks",
-            key: deckSnapshot.id,
-            expectedRevision,
-            payload: next,
-          },
-        ]);
-        if (result.kind === "failed") {
-          if (result.error.code === "STORAGE_CONFLICT")
-            throw new DeckRevisionConflictError(
-              await currentDeckRevision(store, deckSnapshot.id),
-            );
-          throw storageError("Unable to save deck", result.error);
+      let claimedAutosave: PendingAutosaveBatch | null = null;
+      return userWriteLifecycle(store).run(() => {
+        const pending = pendingAutosaves.get(store);
+        if (pending !== undefined && !pending.claimed) {
+          pending.claimed = true;
+          pendingAutosaves.delete(store);
+          claimedAutosave = pending;
         }
-        return storedDeck(
-          requireReturned(result.value, "decks", deckSnapshot.id),
-        );
+        return enqueueDeckMutation(store, async () => {
+          try {
+            const current = requireResult(
+              "Unable to save deck",
+              await readDeckSummary(store, deckSnapshot.id),
+            );
+            if (current === null || current.revision !== expectedRevision) {
+              if (claimedAutosave !== null) {
+                const batch = claimedAutosave;
+                claimedAutosave = null;
+                await settleStandaloneAutosave(store, batch);
+              }
+              throw new DeckRevisionConflictError(current?.revision ?? null);
+            }
+            const next = prepareStoredDeck(
+              {
+                ...deckSnapshot,
+                revision: expectedRevision + 1,
+                updatedAt: latestTimestamp(current.updatedAt, new Date()),
+              },
+              historySnapshot,
+            );
+            const deckMutation: UserMutation = {
+              kind: "put",
+              namespace: "decks",
+              key: deckSnapshot.id,
+              expectedRevision,
+              payload: next,
+            };
+            if (claimedAutosave === null) {
+              return await commitDeckOnly(store, deckMutation, deckSnapshot.id);
+            }
+            const batch = claimedAutosave;
+            claimedAutosave = null;
+            let autosaveMutations: readonly UserMutation[];
+            try {
+              autosaveMutations = await buildAutosaveMutations(
+                store,
+                batch.saved,
+              );
+            } catch (autosaveError) {
+              batch.settled.reject(autosaveError);
+              return await commitDeckOnly(store, deckMutation, deckSnapshot.id);
+            }
+            const combined = await store.writeUser([
+              deckMutation,
+              ...autosaveMutations,
+            ]);
+            if (combined.kind === "ok") {
+              batch.settled.resolve();
+              return storedDeck(
+                requireReturned(combined.value, "decks", deckSnapshot.id),
+              );
+            }
+            // Isolate autosave failures from deck saves: retry deck alone and settle autosave independently.
+            if (combined.error.code === "STORAGE_CONFLICT") {
+              try {
+                const savedDeck = await commitDeckOnly(
+                  store,
+                  deckMutation,
+                  deckSnapshot.id,
+                );
+                await settleStandaloneAutosave(store, batch);
+                return savedDeck;
+              } catch (deckError) {
+                await settleStandaloneAutosave(store, batch);
+                throw deckError;
+              }
+            }
+            if (
+              combined.error.code === "STORAGE_QUOTA_EXCEEDED" ||
+              combined.error.code === "USER_DATA_TOO_LARGE"
+            ) {
+              batch.settled.reject(
+                storageError(
+                  "Unable to append an autosave entry",
+                  combined.error,
+                ),
+              );
+              return await commitDeckOnly(store, deckMutation, deckSnapshot.id);
+            }
+            batch.settled.reject(
+              storageError(
+                "Unable to append an autosave entry",
+                combined.error,
+              ),
+            );
+            throw storageError("Unable to save deck", combined.error);
+          } catch (error) {
+            if (claimedAutosave !== null) {
+              const batch = claimedAutosave;
+              claimedAutosave = null;
+              await settleStandaloneAutosave(store, batch);
+            }
+            throw error;
+          }
+        });
       });
     },
 
@@ -212,48 +320,23 @@ export function createSqliteDeckRepository(
 
     appendAutosave(record) {
       const saved = validateAutosave(snapshot(record));
-      return serializeDeckMutation(store, async () => {
-        const existing = requireResult(
-          "Unable to append an autosave entry",
-          await store.listUser("deck-autosaves"),
-        );
-        const duplicate = existing.find((item) => item.key === saved.id);
-        if (duplicate !== undefined)
-          throw new DeckStorageError("Unable to append an autosave entry");
-        const ordered = [
-          ...existing.map((item) => ({
-            key: item.key,
-            revision: item.revision,
-            record: autosaveRecord(item),
-          })),
-          { key: saved.id, revision: 0, record: saved },
-        ].sort(
-          (left, right) =>
-            left.record.createdAt.localeCompare(right.record.createdAt) ||
-            left.key.localeCompare(right.key),
-        );
-        const mutations: UserMutation[] = [
-          {
-            kind: "put",
-            namespace: "deck-autosaves",
-            key: saved.id,
-            expectedRevision: null,
-            payload: saved,
-          },
-          ...ordered
-            .slice(0, Math.max(0, ordered.length - MAXIMUM_DECK_AUTOSAVES))
-            .filter((item) => item.key !== saved.id)
-            .map((item): UserMutation => ({
-              kind: "delete",
-              namespace: "deck-autosaves",
-              key: item.key,
-              expectedRevision: item.revision,
-            })),
-        ];
-        requireResult(
-          "Unable to append an autosave entry",
-          await store.writeUser(mutations),
-        );
+      return userWriteLifecycle(store).run(() => {
+        const entry: PendingAutosaveBatch = {
+          saved,
+          claimed: false,
+          settled: Promise.withResolvers<void>(),
+        };
+        const existingPending = pendingAutosaves.get(store);
+        if (existingPending === undefined) {
+          pendingAutosaves.set(store, entry);
+        }
+        return enqueueDeckMutation(store, async () => {
+          if (entry.claimed) return;
+          if (pendingAutosaves.get(store) === entry) {
+            pendingAutosaves.delete(store);
+          }
+          await runStandaloneAutosave(store, saved);
+        }).then(() => (entry.claimed ? entry.settled.promise : undefined));
       });
     },
 
@@ -403,6 +486,39 @@ function storedDeck(record: UserRecord): StoredDeck {
   });
 }
 
+function tryStoredDeckSummary(record: UserRecord): DeckRecord | null {
+  if (
+    !isStoredDeckWithValidDeck(record.payload) ||
+    record.payload.deck.revision !== record.revision
+  )
+    return null;
+  if (!isValidDeckRecord(record.payload.deck)) return null;
+  return record.payload.deck;
+}
+
+function cloneDeckRecord(deck: DeckRecord): DeckRecord {
+  return Object.freeze({
+    schemaVersion: deck.schemaVersion,
+    id: deck.id,
+    revision: deck.revision,
+    name: deck.name,
+    createdAt: deck.createdAt,
+    updatedAt: deck.updatedAt,
+    validation: Object.freeze({
+      status: deck.validation.status,
+      issues: Object.freeze(
+        deck.validation.issues.map((issue) => Object.freeze({ ...issue })),
+      ),
+      rulesetRevision: deck.validation.rulesetRevision,
+    }),
+    importedNeedsReview: deck.importedNeedsReview,
+    illustrationCardCode: deck.illustrationCardCode,
+    main: Object.freeze([...deck.main]),
+    extra: Object.freeze([...deck.extra]),
+    side: Object.freeze([...deck.side]),
+  });
+}
+
 function prepareStoredDeck(deck: DeckRecord, history: DeckHistory): StoredDeck {
   const value = { deck, history };
   if (!isStoredDeck(value))
@@ -414,8 +530,8 @@ function prepareStoredDeck(deck: DeckRecord, history: DeckHistory): StoredDeck {
   });
 }
 
-function validateStoredDeck(deck: DeckRecord, history: DeckHistory): void {
-  if (
+function isValidDeckRecord(deck: DeckRecord): boolean {
+  return !(
     deck.schemaVersion !== 1 ||
     !validKey(deck.id) ||
     !Number.isSafeInteger(deck.revision) ||
@@ -433,16 +549,25 @@ function validateStoredDeck(deck: DeckRecord, history: DeckHistory): void {
     ) ||
     typeof deck.importedNeedsReview !== "boolean" ||
     !validOptionalCardCode(deck.illustrationCardCode)
-  )
+  );
+}
+
+function validateStoredDeck(deck: DeckRecord, history: DeckHistory): void {
+  if (!isValidDeckRecord(deck))
     throw new DeckStorageError("Stored deck record is invalid");
-  const updates = [...history.undo, ...history.redo];
+  const totalUpdates = history.undo.length + history.redo.length;
   if (
-    updates.length > MAXIMUM_DECK_UPDATES ||
+    totalUpdates > MAXIMUM_DECK_UPDATES ||
     !Number.isSafeInteger(history.nextSequence) ||
-    history.nextSequence < 1 ||
-    new Set(updates.map((update) => update.sequence)).size !== updates.length ||
-    updates.some(
-      (update) =>
+    history.nextSequence < 1
+  )
+    throw new DeckStorageError("Stored deck history is invalid");
+  const seenSequences = new Set<number>();
+  for (const list of [history.undo, history.redo]) {
+    for (let i = 0; i < list.length; i += 1) {
+      const update = list[i]!;
+      if (
+        seenSequences.has(update.sequence) ||
         update.deckId !== deck.id ||
         !validKey(update.id) ||
         !Number.isSafeInteger(update.sequence) ||
@@ -454,21 +579,23 @@ function validateStoredDeck(deck: DeckRecord, history: DeckHistory): void {
         typeof update.beforeImportedNeedsReview !== "boolean" ||
         typeof update.afterImportedNeedsReview !== "boolean" ||
         !validOptionalCardCode(update.beforeIllustrationCardCode) ||
-        !validOptionalCardCode(update.afterIllustrationCardCode),
-    )
-  )
-    throw new DeckStorageError("Stored deck history is invalid");
-  const ordered = (values: readonly { readonly sequence: number }[]) =>
-    values.every(
-      (update, index) =>
-        index === 0 || values[index - 1]!.sequence < update.sequence,
-    );
-  const continuous = (values: DeckHistory["undo"]) =>
-    values.every((update, index) => {
-      const nextUpdate = values[index + 1];
-      return (
-        nextUpdate === undefined ||
-        sameSnapshot(
+        !validOptionalCardCode(update.afterIllustrationCardCode)
+      )
+        throw new DeckStorageError("Stored deck history is invalid");
+      seenSequences.add(update.sequence);
+    }
+  }
+  const ordered = (values: readonly { readonly sequence: number }[]) => {
+    for (let i = 1; i < values.length; i += 1)
+      if (values[i - 1]!.sequence >= values[i]!.sequence) return false;
+    return true;
+  };
+  const continuous = (values: DeckHistory["undo"]) => {
+    for (let i = 0; i + 1 < values.length; i += 1) {
+      const update = values[i]!;
+      const nextUpdate = values[i + 1]!;
+      if (
+        !sameSnapshot(
           update.after,
           update.afterImportedNeedsReview,
           update.afterIllustrationCardCode,
@@ -476,8 +603,11 @@ function validateStoredDeck(deck: DeckRecord, history: DeckHistory): void {
           nextUpdate.beforeImportedNeedsReview,
           nextUpdate.beforeIllustrationCardCode,
         )
-      );
-    });
+      )
+        return false;
+    }
+    return true;
+  };
   const current = history.undo.at(-1);
   const next = history.redo[0];
   if (
@@ -508,6 +638,32 @@ function validateStoredDeck(deck: DeckRecord, history: DeckHistory): void {
     throw new DeckStorageError("Stored deck history is inconsistent");
 }
 
+function sameZone(a: readonly number[], b: readonly number[]): boolean {
+  const len = a.length;
+  if (len !== b.length) return false;
+  let firstDiff = -1;
+  for (let i = 0; i < len; i += 1) {
+    if (a[i] !== b[i]) {
+      firstDiff = i;
+      break;
+    }
+  }
+  if (firstDiff === -1) return true;
+  const counts = new Map<number, number>();
+  for (let i = firstDiff; i < len; i += 1) {
+    const code = a[i]!;
+    counts.set(code, (counts.get(code) ?? 0) + 1);
+  }
+  for (let i = firstDiff; i < len; i += 1) {
+    const code = b[i]!;
+    const remaining = counts.get(code);
+    if (remaining === undefined) return false;
+    if (remaining === 1) counts.delete(code);
+    else counts.set(code, remaining - 1);
+  }
+  return counts.size === 0;
+}
+
 function sameSnapshot(
   left: DeckCardLists,
   leftImported: boolean,
@@ -516,9 +672,6 @@ function sameSnapshot(
   rightImported: boolean,
   rightIllustration: number | null,
 ): boolean {
-  const sameZone = (a: readonly number[], b: readonly number[]) =>
-    [...a].sort((x, y) => x - y).join(",") ===
-    [...b].sort((x, y) => x - y).join(",");
   return (
     leftImported === rightImported &&
     leftIllustration === rightIllustration &&
@@ -546,9 +699,17 @@ function validateAutosave(value: unknown): DeckAutosaveRecord {
 }
 
 function validCardLists(value: DeckCardLists): boolean {
-  return [value.main, value.extra, value.side].every(
-    (cards) => Array.isArray(cards) && cards.every(validCardCode),
+  return (
+    validCardArray(value.main) &&
+    validCardArray(value.extra) &&
+    validCardArray(value.side)
   );
+}
+function validCardArray(cards: readonly number[]): boolean {
+  if (!Array.isArray(cards)) return false;
+  for (let i = 0; i < cards.length; i += 1)
+    if (!validCardCode(cards[i]!)) return false;
+  return true;
 }
 function validCardCode(value: number): boolean {
   return Number.isSafeInteger(value) && value > 0;
@@ -601,6 +762,158 @@ function storageError(
 ): DeckStorageError {
   return new DeckStorageError(message, { cause });
 }
+async function readDeckSummary(
+  store: UserDataStore,
+  id: DeckId,
+): Promise<
+  StorageResult<{
+    readonly revision: number;
+    readonly updatedAt: string;
+  } | null>
+> {
+  if (store.readUserProjected) {
+    const result = await store.readUserProjected("decks", id, (record) => {
+      if (record === null) return null;
+      const deck = tryStoredDeckSummary(record);
+      if (deck === null) return "invalid" as const;
+      return { revision: record.revision, updatedAt: deck.updatedAt };
+    });
+    if (result.kind === "failed") return result;
+    if (result.value === "invalid")
+      throw new DeckStorageError("Stored deck record is invalid");
+    return result as StorageResult<{
+      readonly revision: number;
+      readonly updatedAt: string;
+    } | null>;
+  }
+  const result = await store.readUser("decks", id);
+  if (result.kind === "failed") return result;
+  if (result.value === null) return { kind: "ok", value: null };
+  const currentDeck = storedDeck(result.value).deck;
+  return {
+    kind: "ok",
+    value: {
+      revision: result.value.revision,
+      updatedAt: currentDeck.updatedAt,
+    },
+  };
+}
+
+async function commitDeckOnly(
+  store: UserDataStore,
+  deckMutation: UserMutation,
+  id: DeckId,
+): Promise<StoredDeck> {
+  const result = await store.writeUser([deckMutation]);
+  if (result.kind === "failed") {
+    if (result.error.code === "STORAGE_CONFLICT")
+      throw new DeckRevisionConflictError(await currentDeckRevision(store, id));
+    throw storageError("Unable to save deck", result.error);
+  }
+  return storedDeck(requireReturned(result.value, "decks", id));
+}
+
+async function buildAutosaveMutations(
+  store: UserDataStore,
+  saved: DeckAutosaveRecord,
+): Promise<readonly UserMutation[]> {
+  let existingEntries: {
+    readonly key: string;
+    readonly revision: number;
+    readonly createdAt: string;
+  }[];
+  if (store.listUserProjected) {
+    const projected = requireResult(
+      "Unable to append an autosave entry",
+      await store.listUserProjected("deck-autosaves", (item) => {
+        if (
+          !isDeckAutosaveRecord(item.payload) ||
+          !validKey(item.payload.id) ||
+          !validKey(item.payload.deckId) ||
+          typeof item.payload.deckName !== "string" ||
+          !validTimestamp(item.payload.createdAt) ||
+          !validCardLists(item.payload)
+        )
+          return null;
+        return {
+          key: item.key,
+          revision: item.revision,
+          createdAt: item.payload.createdAt,
+        };
+      }),
+    );
+    existingEntries = [];
+    for (let i = 0; i < projected.length; i += 1) {
+      const entry = projected[i];
+      if (entry === null || entry === undefined)
+        throw new DeckStorageError("Stored autosave entry is invalid");
+      existingEntries.push(entry);
+    }
+  } else {
+    const existing = requireResult(
+      "Unable to append an autosave entry",
+      await store.listUser("deck-autosaves"),
+    );
+    existingEntries = existing.map((item) => ({
+      key: item.key,
+      revision: item.revision,
+      createdAt: autosaveRecord(item).createdAt,
+    }));
+  }
+  const duplicate = existingEntries.find((item) => item.key === saved.id);
+  if (duplicate !== undefined)
+    throw new DeckStorageError("Unable to append an autosave entry");
+  const ordered = [
+    ...existingEntries,
+    { key: saved.id, revision: 0, createdAt: saved.createdAt },
+  ].sort(
+    (left, right) =>
+      left.createdAt.localeCompare(right.createdAt) ||
+      left.key.localeCompare(right.key),
+  );
+  return [
+    {
+      kind: "put",
+      namespace: "deck-autosaves",
+      key: saved.id,
+      expectedRevision: null,
+      payload: saved,
+    },
+    ...ordered
+      .slice(0, Math.max(0, ordered.length - MAXIMUM_DECK_AUTOSAVES))
+      .filter((item) => item.key !== saved.id)
+      .map((item): UserMutation => ({
+        kind: "delete",
+        namespace: "deck-autosaves",
+        key: item.key,
+        expectedRevision: item.revision,
+      })),
+  ];
+}
+
+async function runStandaloneAutosave(
+  store: UserDataStore,
+  saved: DeckAutosaveRecord,
+): Promise<void> {
+  const mutations = await buildAutosaveMutations(store, saved);
+  requireResult(
+    "Unable to append an autosave entry",
+    await store.writeUser(mutations),
+  );
+}
+
+async function settleStandaloneAutosave(
+  store: UserDataStore,
+  batch: PendingAutosaveBatch,
+): Promise<void> {
+  try {
+    await runStandaloneAutosave(store, batch.saved);
+    batch.settled.resolve();
+  } catch (error) {
+    batch.settled.reject(error);
+  }
+}
+
 async function currentDeckRevision(
   store: UserDataStore,
   id: DeckId,
@@ -608,20 +921,26 @@ async function currentDeckRevision(
   const current = await store.readUser("decks", id);
   return current.kind === "ok" ? (current.value?.revision ?? null) : null;
 }
+function enqueueDeckMutation<T>(
+  store: UserDataStore,
+  operation: () => Promise<T>,
+): Promise<T> {
+  const previous = mutationTails.get(store) ?? Promise.resolve();
+  const result = previous.then(operation, operation);
+  mutationTails.set(
+    store,
+    result.then(
+      () => undefined,
+      () => undefined,
+    ),
+  );
+  return result;
+}
 function serializeDeckMutation<T>(
   store: UserDataStore,
   operation: () => Promise<T>,
 ): Promise<T> {
-  return userWriteLifecycle(store).run(() => {
-    const previous = mutationTails.get(store) ?? Promise.resolve();
-    const result = previous.then(operation, operation);
-    mutationTails.set(
-      store,
-      result.then(
-        () => undefined,
-        () => undefined,
-      ),
-    );
-    return result;
-  });
+  return userWriteLifecycle(store).run(() =>
+    enqueueDeckMutation(store, operation),
+  );
 }

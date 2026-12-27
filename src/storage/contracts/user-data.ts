@@ -57,9 +57,20 @@ export interface UserDataStore {
     namespace: UserNamespace,
     key: string,
   ): Promise<StorageResult<UserRecord | null>>;
+  /** Optional zero-clone projection for read-only callers that clone only the extracted view. */
+  readUserProjected?<T>(
+    namespace: UserNamespace,
+    key: string,
+    project: (record: UserRecord | null) => T,
+  ): Promise<StorageResult<T>>;
   listUser(
     namespace: UserNamespace,
   ): Promise<StorageResult<readonly UserRecord[]>>;
+  /** Optional zero-clone projection for callers that only need a validated subset of each row. */
+  listUserProjected?<T>(
+    namespace: UserNamespace,
+    project: (record: UserRecord) => T,
+  ): Promise<StorageResult<readonly T[]>>;
   writeUser(
     mutations: readonly UserMutation[],
   ): Promise<StorageResult<readonly UserRecord[]>>;

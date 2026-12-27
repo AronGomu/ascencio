@@ -92,6 +92,7 @@ export function createSqliteUserServices(
     "read",
     { version: 1, beats: [] },
     isReadLogPayload,
+    cloneReadLog,
   );
 
   const preferences: UserPreferencePorts = Object.freeze({
@@ -199,6 +200,7 @@ class PreferenceQueue<T extends object> {
   readonly #key: string;
   readonly #fallback: T;
   readonly #validate: (value: unknown) => value is T;
+  readonly #clone: (value: T) => T;
   #value: T;
   #revision: number | null = null;
   #hydration: Promise<StorageResult<void>> | null = null;
@@ -210,12 +212,14 @@ class PreferenceQueue<T extends object> {
     key: string,
     fallback: T,
     validate: (value: unknown) => value is T,
+    cloneValue: (value: T) => T = clone,
   ) {
     this.#store = store;
     this.#namespace = namespace;
     this.#key = key;
-    this.#fallback = clone(fallback);
-    this.#value = clone(fallback);
+    this.#clone = cloneValue;
+    this.#fallback = cloneValue(fallback);
+    this.#value = cloneValue(fallback);
     this.#validate = validate;
   }
 
@@ -224,7 +228,7 @@ class PreferenceQueue<T extends object> {
       await this.#tail;
       const hydrated = await this.#hydrate();
       if (hydrated.kind === "failed") throw storageError(hydrated.error);
-      return clone(this.#value);
+      return this.#clone(this.#value);
     });
   }
 
@@ -234,19 +238,22 @@ class PreferenceQueue<T extends object> {
       const hydrated = await this.#hydrate();
       if (hydrated.kind === "failed") throw storageError(hydrated.error);
       // This is the record revision, never the database-wide revision.
-      return { value: clone(this.#value), present: this.#revision !== null };
+      return {
+        value: this.#clone(this.#value),
+        present: this.#revision !== null,
+      };
     });
   }
 
   invalidate(): void {
-    this.#value = clone(this.#fallback);
+    this.#value = this.#clone(this.#fallback);
     this.#revision = null;
     this.#hydration = null;
     this.#tail = Promise.resolve(ok(undefined));
   }
 
   replace(value: T, revision: number | null): void {
-    this.#value = clone(value);
+    this.#value = this.#clone(value);
     this.#revision = revision;
     this.#hydration = Promise.resolve(ok(undefined));
     this.#tail = Promise.resolve(ok(undefined));
@@ -260,12 +267,14 @@ class PreferenceQueue<T extends object> {
       return Promise.resolve(failed("USER_DATA_INVALID"));
     }
     return this.#enqueue(() =>
-      this.#write((current) => ({ ...current, ...patchSnapshot })),
+      this.#write((current) => ({ ...current, ...patchSnapshot }), true),
     );
   }
 
-  mutate(change: (current: T) => T): Promise<StorageResult<T>> {
-    return this.#enqueue(() => this.#write(change));
+  mutateVoid(change: (current: T) => T): Promise<StorageResult<void>> {
+    return this.#enqueue(() => this.#write(change, false)).then((result) =>
+      result.kind === "ok" ? ok(undefined) : result,
+    );
   }
 
   flush(): Promise<StorageResult<void>> {
@@ -306,24 +315,28 @@ class PreferenceQueue<T extends object> {
     const result = await this.#store.readUser(this.#namespace, this.#key);
     if (result.kind === "failed") return result;
     if (result.value === null) {
-      this.#value = clone(this.#fallback);
+      this.#value = this.#clone(this.#fallback);
       this.#revision = null;
       return ok(undefined);
     }
     if (!this.#validate(result.value.payload))
       return failed("USER_DATA_INVALID");
-    this.#value = clone(result.value.payload);
+    this.#value = this.#clone(result.value.payload);
     this.#revision = result.value.revision;
     return ok(undefined);
   }
 
-  async #write(change: (current: T) => T): Promise<StorageResult<T>> {
+  async #write(
+    change: (current: T) => T,
+    cloneReturn: boolean,
+  ): Promise<StorageResult<T>> {
     const hydrated = await this.#hydrate();
     if (hydrated.kind === "failed") return hydrated;
     for (let attempt = 0; attempt < 2; attempt += 1) {
       let candidate: T;
       try {
-        candidate = clone(change(clone(this.#value)));
+        // Internal pure callbacks never mutate `this.#value`, and `writeUser` snapshots payloads.
+        candidate = change(this.#value);
       } catch {
         return failed("USER_DATA_INVALID");
       }
@@ -341,9 +354,9 @@ class PreferenceQueue<T extends object> {
         const record = result.value[0];
         if (!this.#validWrittenRecord(record))
           return failed("USER_DATA_INVALID");
-        this.#value = clone(record.payload);
+        this.#value = this.#clone(record.payload);
         this.#revision = record.revision;
-        return ok(clone(this.#value));
+        return ok(cloneReturn ? this.#clone(this.#value) : this.#value);
       }
       if (result.error.code !== "STORAGE_CONFLICT" || attempt === 1)
         return result;
@@ -389,14 +402,12 @@ function readLogPort(queue: PreferenceQueue<ReadLogPayload>): StoryReadLogPort {
         beatId.length > 65_536
       )
         return Promise.resolve(failed<void>("USER_DATA_INVALID"));
-      return queue
-        .mutate((current) => ({
-          version: 1,
-          beats: current.beats.includes(beatId)
-            ? current.beats
-            : [...current.beats, beatId],
-        }))
-        .then((result) => (result.kind === "ok" ? ok(undefined) : result));
+      return queue.mutateVoid((current) => ({
+        version: 1,
+        beats: current.beats.includes(beatId)
+          ? current.beats
+          : [...current.beats, beatId],
+      }));
     },
     flush: () => queue.flush(),
   });
@@ -409,29 +420,51 @@ function sharedQueue<T extends object>(
   key: string,
   fallback: T,
   validate: (value: unknown) => value is T,
+  cloneValue: (value: T) => T = clone,
 ): PreferenceQueue<T> {
   let queue = queues.get(store);
   if (queue === undefined) {
-    queue = new PreferenceQueue(store, namespace, key, fallback, validate);
+    queue = new PreferenceQueue(
+      store,
+      namespace,
+      key,
+      fallback,
+      validate,
+      cloneValue,
+    );
     queues.set(store, queue);
   }
   return queue;
+}
+
+function cloneReadLog(value: ReadLogPayload): ReadLogPayload {
+  return { version: 1, beats: [...value.beats] };
 }
 
 function isReadLogPayload(value: unknown): value is ReadLogPayload {
   if (typeof value !== "object" || value === null || Array.isArray(value))
     return false;
   const record = value as Record<string, unknown>;
+  let ownCount = 0;
+  for (const key in record) {
+    if (Object.hasOwn(record, key)) ownCount += 1;
+  }
   if (
-    Object.keys(record).sort().join("\n") !== "beats\nversion" ||
+    ownCount !== 2 ||
+    !Object.prototype.propertyIsEnumerable.call(record, "version") ||
+    !Object.prototype.propertyIsEnumerable.call(record, "beats") ||
     record.version !== 1 ||
     !Array.isArray(record.beats)
   )
     return false;
-  return (
-    record.beats.every((beat) => typeof beat === "string" && beat.length > 0) &&
-    new Set(record.beats).size === record.beats.length
-  );
+  const seen = new Set<string>();
+  for (let i = 0; i < record.beats.length; i += 1) {
+    const beat: unknown = record.beats[i];
+    if (typeof beat !== "string" || beat.length === 0 || seen.has(beat))
+      return false;
+    seen.add(beat);
+  }
+  return true;
 }
 
 function restoredValue<T>(

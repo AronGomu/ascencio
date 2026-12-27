@@ -323,4 +323,135 @@ describe("JSON user persistence", () => {
     ).toBe(true);
     await client.close();
   });
+
+  it("preserves cached untouched records and caller isolation across incremental writes and deletes", async () => {
+    const f = fixture();
+    const initial = allUserMutations();
+    const written = value(await f.store.writeUser(initial));
+    // Mutating the returned record must not corrupt the store's cached state or serialized bytes.
+    const prefReturned = written.find((row) => row.namespace === "preferences");
+    (
+      prefReturned!.payload as { rotationNoticeDismissed: boolean }
+    ).rotationNoticeDismissed = true;
+    expect(
+      value(await f.store.readUser("preferences", "shell"))?.payload,
+    ).toEqual(DEFAULT_SHELL_SETTINGS);
+
+    value(
+      await f.store.writeUser([
+        {
+          kind: "put",
+          namespace: "preferences",
+          key: "shell",
+          expectedRevision: 1,
+          payload: {
+            ...DEFAULT_SHELL_SETTINGS,
+            rotationNoticeDismissed: true,
+          },
+        },
+        {
+          kind: "delete",
+          namespace: "deck-meta",
+          key: "lastOpened",
+          expectedRevision: 1,
+        },
+      ]),
+    );
+    const parsed = value(parseUserDocument(f.source()!));
+    expect(parsed.revision).toBe(2);
+    expect(
+      parsed.records.find(
+        (r) => r.namespace === "preferences" && r.key === "shell",
+      )?.payload,
+    ).toMatchObject({ rotationNoticeDismissed: true });
+    expect(
+      parsed.records.find(
+        (r) => r.namespace === "deck-meta" && r.key === "lastOpened",
+      ),
+    ).toBeUndefined();
+    const initialDeck = initial.find(
+      (m): m is Extract<typeof m, { readonly kind: "put" }> =>
+        m.kind === "put" && m.namespace === "decks",
+    );
+    expect(
+      parsed.records.find((r) => r.namespace === "decks")?.payload,
+    ).toEqual(initialDeck?.payload);
+  });
+
+  it("nativeUserJsonBackend avoids full JSON.parse via numeric expectedRevision and handles IPC drops safely", async () => {
+    let saved: string | null = null;
+    const seenExpectedRevisions: number[] = [];
+    const parseSpy = vi.spyOn(JSON, "parse");
+    native.invoke.mockImplementation(
+      async (
+        command: string,
+        args?: { source: string; expectedRevision: number },
+      ) => {
+        if (command === "native_user_json_open")
+          return { sessionId: "writer", source: saved };
+        if (command === "native_user_json_commit" && args) {
+          seenExpectedRevisions.push(args.expectedRevision);
+          saved = args.source;
+          return { kind: "ok", value: undefined };
+        }
+        if (command === "native_user_json_close") return;
+        throw new Error(command);
+      },
+    );
+    const backend = nativeUserJsonBackend();
+    const store = new JsonUserDataStore(backend);
+    value(await store.writeUser([preference()]));
+    parseSpy.mockClear();
+    value(
+      await store.writeUser([
+        preference(1, {
+          ...DEFAULT_SHELL_SETTINGS,
+          rotationNoticeDismissed: true,
+        }),
+      ]),
+    );
+    expect(seenExpectedRevisions).toEqual([0, 1]);
+    // Direct 2-arg caller with standard prefix also skips full JSON.parse.
+    parseSpy.mockClear();
+    await backend.write(saved!, saved!);
+    expect(parseSpy).not.toHaveBeenCalled();
+    expect(seenExpectedRevisions.at(-1)).toBe(2);
+    // Direct 2-arg caller with non-standard key order falls back cleanly to JSON.parse.
+    await backend.write(
+      saved!,
+      JSON.stringify({
+        records: [],
+        revision: 7,
+        schemaVersion: 1,
+        format: "ascencio-user-data-json",
+      }),
+    );
+    expect(seenExpectedRevisions.at(-1)).toBe(7);
+
+    // Persistent double IPC failure transitions store to uncertain without corrupting saved bytes.
+    const beforeDrop = saved;
+    native.invoke.mockImplementation(async (command: string) => {
+      if (command === "native_user_json_commit")
+        throw new Error("IPC channel dropped");
+      if (command === "native_user_json_close") return;
+      throw new Error(command);
+    });
+    expect(
+      await store.writeUser([
+        preference(2, {
+          ...DEFAULT_SHELL_SETTINGS,
+          rotationNoticeDismissed: false,
+        }),
+      ]),
+    ).toEqual({ kind: "failed", error: { code: "STORAGE_UNAVAILABLE" } });
+    expect(store.persistence.uncertain).toBe(true);
+    expect(saved).toBe(beforeDrop);
+    // Subsequent writes stay blocked while uncertain.
+    expect(await store.writeUser([preference(3)])).toEqual({
+      kind: "failed",
+      error: { code: "STORAGE_UNAVAILABLE" },
+    });
+    await store.close();
+    parseSpy.mockRestore();
+  });
 });

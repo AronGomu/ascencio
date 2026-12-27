@@ -1,7 +1,9 @@
 use crate::native_io_trace::{self, Category, Operation};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::value::RawValue;
 use std::{
+    borrow::Cow,
+    collections::HashSet,
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
@@ -11,6 +13,7 @@ use tauri::Manager;
 use uuid::Uuid;
 
 const MAX_BYTES: usize = 256 * 1024 * 1024;
+const MAX_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SAFE_REVISION: u64 = 9_007_199_254_740_991;
 const NAMESPACES: &[&str] = &[
     "decks",
@@ -30,7 +33,7 @@ struct UserWriter {
     _lock: fs::File,
     initial: Option<String>,
     revision: u64,
-    last_digest: Option<String>,
+    last_digest: Option<[u8; 32]>,
     uncertain: bool,
 }
 #[derive(Serialize)]
@@ -38,6 +41,24 @@ struct UserWriter {
 pub(crate) struct UserOpened {
     session_id: String,
     source: Option<String>,
+}
+
+fn sweep_orphan_temps(parent: &Path) {
+    let Ok(entries) = fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if name.starts_with("user-data-")
+            && name.ends_with(".json.tmp")
+            && entry.file_type().is_ok_and(|kind| kind.is_file())
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 fn open_writer(path: PathBuf) -> Result<UserWriter, String> {
@@ -51,14 +72,16 @@ fn open_writer(path: PathBuf) -> Result<UserWriter, String> {
         .open(parent.join("user-data.lock"))
         .map_err(|e| e.to_string())?;
     lock.try_lock().map_err(|_| "APP_ALREADY_OPEN")?;
+    // Exclusive writer lock is held; clean up any orphaned temp files from prior mid-write crashes.
+    sweep_orphan_temps(parent);
     let initial = read_source(&path)?;
     let revision = match &initial {
-        Some(source) => {
-            // Preserve syntax locations from the same startup buffer for recovery.
-            let _: serde_json::Value = serde_json::from_str(source)
-                .map_err(|e| format!("USER_DATA_INVALID: user-data.json: {e}"))?;
-            validate_source(source).map_err(|code| format!("{code}: user-data.json"))?.revision
-        },
+        Some(source) => validate_source_detailed(source).map_err(|(code, detail)| match detail {
+            Some(error) if error.is_syntax() || error.is_eof() => {
+                format!("{code}: user-data.json: {error}")
+            }
+            _ => format!("{code}: user-data.json"),
+        })?,
         None => 0,
     };
     Ok(UserWriter {
@@ -77,24 +100,24 @@ fn write_cached(
     expected_revision: u64,
 ) -> Result<WriteOutcome, String> {
     use sha2::{Digest, Sha256};
-    let document = match validate_source(source) {
-        Ok(d) => d,
+    let revision = match validate_source(source) {
+        Ok(rev) => rev,
         Err(code) => return Ok(failed(code)),
     };
-    let digest = format!("{:x}", Sha256::digest(source.as_bytes()));
+    let digest: [u8; 32] = Sha256::digest(source.as_bytes()).into();
     if writer.uncertain {
         return Err("USER_WRITE_OUTCOME_UNKNOWN".into());
     }
     // Exact retry after a lost IPC acknowledgement, with no file read.
-    if document.revision == writer.revision
-        && writer.last_digest.as_ref() == Some(&digest)
+    if revision == writer.revision
+        && writer.last_digest == Some(digest)
         && expected_revision.checked_add(1) == Some(writer.revision)
     {
         return Ok(WriteOutcome::Ok { value: () });
     }
     if expected_revision != writer.revision
         || writer.revision == MAX_SAFE_REVISION
-        || document.revision != writer.revision + 1
+        || revision != writer.revision + 1
     {
         return Ok(failed("STORAGE_CONFLICT"));
     }
@@ -129,7 +152,7 @@ fn write_cached(
         writer.uncertain = true;
         return Err("USER_WRITE_OUTCOME_UNKNOWN".into());
     }
-    writer.revision = document.revision;
+    writer.revision = revision;
     writer.last_digest = Some(digest);
     writer.initial = None;
     Ok(WriteOutcome::Ok { value: () })
@@ -144,7 +167,7 @@ pub(crate) async fn native_user_json_open(
     if state.0.lock().map_err(|e| e.to_string())?.is_some() {
         return Err("USER_WRITER_SESSION_ACTIVE".into());
     }
-    let writer = tauri::async_runtime::spawn_blocking(move || open_writer(path))
+    let mut writer = tauri::async_runtime::spawn_blocking(move || open_writer(path))
         .await
         .map_err(|e| e.to_string())??;
     let mut current = state.0.lock().map_err(|e| e.to_string())?;
@@ -153,7 +176,7 @@ pub(crate) async fn native_user_json_open(
     }
     let result = UserOpened {
         session_id: writer.token.clone(),
-        source: writer.initial.clone(),
+        source: writer.initial.take(),
     };
     *current = Some(writer);
     Ok(result)
@@ -191,20 +214,25 @@ pub(crate) async fn native_user_json_commit(
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Document {
-    format: String,
+struct Document<'a> {
+    #[serde(borrow)]
+    format: Cow<'a, str>,
     schema_version: u8,
     revision: u64,
-    records: Vec<Record>,
+    #[serde(borrow)]
+    records: Vec<Record<'a>>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Record {
-    namespace: String,
-    key: String,
+struct Record<'a> {
+    #[serde(borrow)]
+    namespace: Cow<'a, str>,
+    #[serde(borrow)]
+    key: Cow<'a, str>,
     revision: u64,
-    payload: Value,
+    #[serde(borrow)]
+    payload: &'a RawValue,
 }
 
 #[derive(Serialize)]
@@ -252,45 +280,48 @@ fn read_source(path: &Path) -> Result<Option<String>, String> {
         .map_err(|e| e.to_string())
 }
 
-fn validate_source(source: &str) -> Result<Document, &'static str> {
+fn validate_source(source: &str) -> Result<u64, &'static str> {
+    validate_source_detailed(source).map_err(|(code, _)| code)
+}
+
+fn validate_source_detailed(source: &str) -> Result<u64, (&'static str, Option<serde_json::Error>)> {
     if source.len() > MAX_BYTES {
-        return Err("USER_DATA_TOO_LARGE");
+        return Err(("USER_DATA_TOO_LARGE", None));
     }
     let _parse =
         native_io_trace::start(Category::UserData, Operation::Parse, "user-json-validation");
-    let document: Document = serde_json::from_str(source).map_err(|_| "USER_DATA_INVALID")?;
+    let document: Document<'_> =
+        serde_json::from_str(source).map_err(|error| ("USER_DATA_INVALID", Some(error)))?;
     if document.format != "ascencio-user-data-json"
         || document.schema_version != 1
         || document.revision > MAX_SAFE_REVISION
     {
-        return Err("USER_DATA_INVALID");
+        return Err(("USER_DATA_INVALID", None));
     }
-    let mut keys = std::collections::HashSet::new();
+    let mut keys = HashSet::with_capacity(document.records.len());
     for record in &document.records {
-        if !NAMESPACES.contains(&record.namespace.as_str())
-            || record.key.is_empty()
-            || record.key.encode_utf16().count() > 256
-            || record.key.contains('\0')
+        let namespace = record.namespace.as_ref();
+        let key = record.key.as_ref();
+        if !NAMESPACES.contains(&namespace)
+            || key.is_empty()
+            || key.encode_utf16().count() > 256
+            || key.contains('\0')
             || record.revision == 0
             || record.revision > MAX_SAFE_REVISION
-            || !keys.insert((&record.namespace, &record.key))
+            || !keys.insert((namespace, key))
         {
-            return Err("USER_DATA_INVALID");
+            return Err(("USER_DATA_INVALID", None));
         }
-        if serde_json::to_vec(&record.payload)
-            .map_err(|_| "USER_DATA_INVALID")?
-            .len()
-            > 16 * 1024 * 1024
-        {
-            return Err("USER_DATA_TOO_LARGE");
+        if record.payload.get().len() > MAX_PAYLOAD_BYTES {
+            return Err(("USER_DATA_TOO_LARGE", None));
         }
     }
-    Ok(document)
+    Ok(document.revision)
 }
 
 #[cfg(test)]
 fn write_source(path: &Path, source: &str, expected: Option<&str>) -> WriteOutcome {
-    let document = match validate_source(source) {
+    let document_revision = match validate_source(source) {
         Ok(value) => value,
         Err(code) => return failed(code),
     };
@@ -303,12 +334,12 @@ fn write_source(path: &Path, source: &str, expected: Option<&str>) -> WriteOutco
     }
     let revision = match current.as_deref() {
         Some(value) => match validate_source(value) {
-            Ok(value) => value.revision,
+            Ok(value) => value,
             Err(code) => return failed(code),
         },
         None => 0,
     };
-    if revision == MAX_SAFE_REVISION || document.revision != revision + 1 {
+    if revision == MAX_SAFE_REVISION || document_revision != revision + 1 {
         return failed("STORAGE_CONFLICT");
     }
     let Some(parent) = path.parent() else {
@@ -508,5 +539,53 @@ mod tests {
         ));
         assert_eq!(read_source(&path).unwrap(), Some(first));
         fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn open_writer_sweeps_orphan_temp_files_without_touching_saved_data() {
+        let root = std::env::temp_dir().join(format!("ascencio-orphan-tmp-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("user-data.json");
+        let orphan = root.join("user-data-deadbeef.json.tmp");
+        let unrelated = root.join("unrelated.tmp");
+        fs::write(&path, source(1)).unwrap();
+        fs::write(&orphan, "partial write").unwrap();
+        fs::write(&unrelated, "keep me").unwrap();
+        let mut writer = open_writer(path.clone()).unwrap();
+        assert!(!orphan.exists());
+        assert!(unrelated.exists());
+        assert_eq!(writer.revision, 1);
+        assert!(writer.initial.take().is_some());
+        assert!(writer.initial.is_none());
+        drop(writer);
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn open_writer_preserves_syntax_error_line_and_column_with_raw_value_parser() {
+        let root = std::env::temp_dir().join(format!("ascencio-syntax-err-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("user-data.json");
+        fs::write(&path, "{\n  \"format\": \n}").unwrap();
+        let err = open_writer(path.clone()).err().unwrap();
+        assert!(err.starts_with("USER_DATA_INVALID: user-data.json: "), "{err}");
+        assert!(err.contains("line 3 column 1"), "{err}");
+
+        fs::write(&path, "{}").unwrap();
+        let schema_err = open_writer(path).err().unwrap();
+        assert_eq!(schema_err, "USER_DATA_INVALID: user-data.json");
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn validate_source_enforces_payload_size_limit_and_duplicate_keys() {
+        let duplicate = r#"{"format":"ascencio-user-data-json","schemaVersion":1,"revision":1,"records":[{"namespace":"deck-meta","key":"lastOpened","revision":1,"payload":"a"},{"namespace":"deck-meta","key":"lastOpened","revision":1,"payload":"b"}]}"#;
+        assert_eq!(validate_source(duplicate), Err("USER_DATA_INVALID"));
+
+        let oversized_payload = format!(
+            r#"{{"format":"ascencio-user-data-json","schemaVersion":1,"revision":1,"records":[{{"namespace":"deck-meta","key":"lastOpened","revision":1,"payload":"{}"}}]}}"#,
+            "x".repeat(MAX_PAYLOAD_BYTES)
+        );
+        assert_eq!(
+            validate_source(&oversized_payload),
+            Err("USER_DATA_TOO_LARGE")
+        );
     }
 }

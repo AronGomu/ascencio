@@ -1,6 +1,11 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::{fs, io::Write, path::PathBuf, sync::Mutex};
+use std::{
+    fs,
+    io::{self, BufWriter, Write},
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
 use tauri::{AppHandle, Manager};
 #[derive(Default)]
 pub(crate) struct ExitControl(pub(crate) AtomicBool);
@@ -45,20 +50,29 @@ pub(crate) struct Diagnostic {
     remediation: String,
 }
 
+#[derive(Clone)]
+struct SharedDiagnostic(Arc<Diagnostic>);
+
+impl Serialize for SharedDiagnostic {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Status {
     session_id: String,
     path: Option<String>,
     logging_error: Option<String>,
-    diagnostics: Vec<Diagnostic>,
+    diagnostics: Vec<SharedDiagnostic>,
     dropped_diagnostics: u64,
 }
 pub(crate) struct Diagnostics(Mutex<Log>);
 struct Log {
     status: Status,
-    json: Option<fs::File>,
-    text: Option<fs::File>,
+    json: Option<BufWriter<fs::File>>,
+    text: Option<BufWriter<fs::File>>,
     folder: Option<PathBuf>,
 }
 
@@ -117,8 +131,8 @@ impl Diagnostics {
             Ok((path, json, text)) => {
                 log.folder = path.parent().map(PathBuf::from);
                 log.status.path = Some(path.to_string_lossy().into_owned());
-                log.json = Some(json);
-                log.text = Some(text);
+                log.json = Some(BufWriter::new(json));
+                log.text = Some(BufWriter::new(text));
             }
             Err(error) => {
                 log.status.logging_error = Some(error);
@@ -126,11 +140,7 @@ impl Diagnostics {
         }
     }
     pub(crate) fn record(&self, diagnostic: Diagnostic) -> Result<Status, String> {
-        if serde_json::to_vec(&diagnostic)
-            .map_err(|e| e.to_string())?
-            .len()
-            > 32 * 1024
-            || !["error", "warning"].contains(&diagnostic.severity.as_str())
+        if !["error", "warning"].contains(&diagnostic.severity.as_str())
             || diagnostic.code.is_empty()
             || diagnostic.code.len() > 80
             || !diagnostic
@@ -143,36 +153,25 @@ impl Diagnostics {
         {
             return Err("DIAGNOSTIC_INVALID".into());
         }
+        // Serialize once for both the 32 KiB size limit and the JSONL log output.
+        let line = serde_json::to_string(&diagnostic).map_err(|e| e.to_string())?;
+        if line.len() > 32 * 1024 {
+            return Err("DIAGNOSTIC_INVALID".into());
+        }
         let mut log = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if log.status.diagnostics.len() == 256 {
             log.status.dropped_diagnostics += 1;
             return Ok(log.status.clone());
         }
-        let line = serde_json::to_string(&diagnostic).map_err(|e| e.to_string())?;
-        let readable = format!(
-            "{} [{}] {}\nOrigin: {}\nExpected: {}\nReceived: {}\nNotes: {}\nRemedy: {}\nCauses: {}\n\n",
-            diagnostic.severity,
-            diagnostic.code,
-            diagnostic.message,
-            diagnostic
-                .source
-                .as_ref()
-                .map(|s| format!("{}{}{}", s.file, s.pointer.as_deref().unwrap_or(""), s.line.map(|line| format!(":{line}{}", s.column.map(|column| format!(":{column}")).unwrap_or_default())).unwrap_or_default()))
-                .unwrap_or_else(|| diagnostic.phase.clone()),
-            diagnostic.expected.as_deref().unwrap_or(""),
-            diagnostic.received.as_deref().unwrap_or(""),
-            diagnostic.notes.iter().map(|note| format!("{}{}", note.message, note.source.as_ref().map(|s| format!(" at {}{}", s.file, s.pointer.as_deref().unwrap_or(""))).unwrap_or_default())).collect::<Vec<_>>().join("\n"),
-            diagnostic.remediation,
-            diagnostic.causes.join(" -> ")
-        );
-        let result = (|| -> std::io::Result<()> {
-            if let Some(file) = &mut log.json {
-                writeln!(file, "{line}")?;
-                file.flush()?;
+        let result = (|| -> io::Result<()> {
+            if let Some(writer) = &mut log.json {
+                writer.write_all(line.as_bytes())?;
+                writer.write_all(b"\n")?;
+                writer.flush()?;
             }
-            if let Some(file) = &mut log.text {
-                file.write_all(readable.as_bytes())?;
-                file.flush()?;
+            if let Some(writer) = &mut log.text {
+                write_readable(writer, &diagnostic)?;
+                writer.flush()?;
             }
             Ok(())
         })();
@@ -182,9 +181,61 @@ impl Diagnostics {
             log.json = None;
             log.text = None;
         }
-        log.status.diagnostics.push(diagnostic);
+        log.status
+            .diagnostics
+            .push(SharedDiagnostic(Arc::new(diagnostic)));
         Ok(log.status.clone())
     }
+}
+
+fn write_readable(writer: &mut impl Write, diagnostic: &Diagnostic) -> io::Result<()> {
+    write!(
+        writer,
+        "{} [{}] {}\nOrigin: ",
+        diagnostic.severity, diagnostic.code, diagnostic.message
+    )?;
+    if let Some(source) = &diagnostic.source {
+        writer.write_all(source.file.as_bytes())?;
+        if let Some(pointer) = &source.pointer {
+            writer.write_all(pointer.as_bytes())?;
+        }
+        if let Some(line) = source.line {
+            write!(writer, ":{line}")?;
+            if let Some(column) = source.column {
+                write!(writer, ":{column}")?;
+            }
+        }
+    } else {
+        writer.write_all(diagnostic.phase.as_bytes())?;
+    }
+    write!(
+        writer,
+        "\nExpected: {}\nReceived: {}\nNotes: ",
+        diagnostic.expected.as_deref().unwrap_or(""),
+        diagnostic.received.as_deref().unwrap_or("")
+    )?;
+    for (index, note) in diagnostic.notes.iter().enumerate() {
+        if index > 0 {
+            writer.write_all(b"\n")?;
+        }
+        writer.write_all(note.message.as_bytes())?;
+        if let Some(source) = &note.source {
+            write!(
+                writer,
+                " at {}{}",
+                source.file,
+                source.pointer.as_deref().unwrap_or("")
+            )?;
+        }
+    }
+    write!(writer, "\nRemedy: {}\nCauses: ", diagnostic.remediation)?;
+    for (index, cause) in diagnostic.causes.iter().enumerate() {
+        if index > 0 {
+            writer.write_all(b" -> ")?;
+        }
+        writer.write_all(cause.as_bytes())?;
+    }
+    writer.write_all(b"\n\n")
 }
 
 #[tauri::command]
@@ -295,6 +346,65 @@ mod tests {
             256
         );
         drop(log);
+        drop(state);
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn record_preserves_wire_json_shape_and_rejects_oversized_payloads() {
+        let root = std::env::temp_dir().join(format!("ascencio-log-wire-{}", Uuid::new_v4()));
+        let state = Diagnostics::default();
+        state.initialize(Ok(root.clone()));
+        let valid = Diagnostic {
+            code: "MOD_CARD_SCHEMA".into(),
+            severity: "warning".into(),
+            phase: "mod-composition".into(),
+            message: "Unexpected field".into(),
+            source: Some(Location {
+                file: "cards/a.json".into(),
+                pointer: Some("/atk".into()),
+                line: Some(4),
+                column: Some(12),
+                mod_id: Some("example".into()),
+            }),
+            expected: Some("number".into()),
+            received: Some("string".into()),
+            notes: vec![Note {
+                message: "Check card JSON".into(),
+                source: Some(Location {
+                    file: "cards/a.json".into(),
+                    pointer: Some("/atk".into()),
+                    line: None,
+                    column: None,
+                    mod_id: None,
+                }),
+            }],
+            causes: vec!["cause-1".into(), "cause-2".into()],
+            remediation: "Fix atk".into(),
+        };
+        let status = state.record(valid.clone()).unwrap();
+        let json = serde_json::to_value(&status).unwrap();
+        assert_eq!(json["droppedDiagnostics"], 0);
+        assert_eq!(json["diagnostics"][0]["code"], "MOD_CARD_SCHEMA");
+        assert_eq!(json["diagnostics"][0]["source"]["line"], 4);
+        assert_eq!(json["diagnostics"][0]["source"]["column"], 12);
+        let readable = fs::read_to_string(
+            std::path::Path::new(status.path.as_ref().unwrap()).with_extension("txt"),
+        )
+        .unwrap();
+        assert!(readable.contains("Origin: cards/a.json/atk:4:12\n"));
+        assert!(readable.contains("Notes: Check card JSON at cards/a.json/atk\n"));
+        assert!(readable.contains("Causes: cause-1 -> cause-2\n"));
+
+        let mut oversized = valid;
+        oversized.message = "x".repeat(33 * 1024);
+        assert_eq!(state.record(oversized).err().as_deref(), Some("DIAGNOSTIC_INVALID"));
+        assert_eq!(
+            fs::read_to_string(status.path.as_ref().unwrap())
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
         drop(state);
         fs::remove_dir_all(root).unwrap();
     }

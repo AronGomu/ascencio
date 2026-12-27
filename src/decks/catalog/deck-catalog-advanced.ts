@@ -222,13 +222,26 @@ function textTerms(query: string): readonly TextTerm[] {
   return terms;
 }
 
+const LOWER_DESCRIPTIONS = new WeakMap<DeckBuilderCardView, string>();
+
+function lowerDescriptionOf(card: DeckBuilderCardView): string {
+  const cached = LOWER_DESCRIPTIONS.get(card);
+  if (cached !== undefined) return cached;
+  const lower = card.description.toLowerCase();
+  if (Object.isFrozen(card)) LOWER_DESCRIPTIONS.set(card, lower);
+  return lower;
+}
+
 function normalizedTextMatches(
   description: string,
   terms: readonly TextTerm[],
 ): boolean {
-  return terms.every(({ exclude, value }) =>
-    exclude ? !description.includes(value) : description.includes(value),
-  );
+  for (let i = 0; i < terms.length; i++) {
+    const term = terms[i]!;
+    const found = description.includes(term.value);
+    if (term.exclude ? found : !found) return false;
+  }
+  return true;
 }
 
 export function cardTextMatches(description: string, query: string): boolean {
@@ -360,8 +373,37 @@ export function compileAdvancedDeckCatalogMatcher(
     numericCriterionError(filters.pendulumScale, 0, 13) !== null;
   if (invalidNumeric) return () => false;
 
+  const traits = filters.traits;
+  const hasTraits = traits.length > 0;
+  const hasMarkers = filters.linkMarkers.length > 0;
+  const hasTerms = terms.length > 0;
+  if (
+    hasTerms &&
+    code === null &&
+    filters.family === null &&
+    filters.attribute === null &&
+    filters.race === null &&
+    filters.summonFrame === null &&
+    !hasTraits &&
+    filters.attack === null &&
+    filters.defense === null &&
+    filters.levelRank === null &&
+    filters.linkRating === null &&
+    filters.pendulumScale === null &&
+    filters.spellProperty === null &&
+    filters.trapProperty === null &&
+    !hasMarkers
+  ) {
+    if (terms.length === 1) {
+      const { exclude, value } = terms[0]!;
+      return exclude
+        ? (card) => !lowerDescriptionOf(card).includes(value)
+        : (card) => lowerDescriptionOf(card).includes(value);
+    }
+    return (card) => normalizedTextMatches(lowerDescriptionOf(card), terms);
+  }
+
   return (card) => {
-    const hasSubtype = (value: string) => card.subtypes.includes(value);
     if (code !== null && card.code !== code) return false;
     if (filters.family !== null && card.family !== filters.family) return false;
     if (filters.attribute !== null && card.attribute !== filters.attribute)
@@ -369,10 +411,14 @@ export function compileAdvancedDeckCatalogMatcher(
     if (filters.race !== null && card.race !== filters.race) return false;
     if (
       filters.summonFrame !== null &&
-      (card.family !== "monster" || !hasSubtype(filters.summonFrame))
+      (card.family !== "monster" ||
+        !card.subtypes.includes(filters.summonFrame))
     )
       return false;
-    if (!filters.traits.every(hasSubtype)) return false;
+    if (hasTraits) {
+      for (let i = 0; i < traits.length; i++)
+        if (!card.subtypes.includes(traits[i]!)) return false;
+    }
     if (
       filters.attack !== null &&
       (card.attack === null ||
@@ -420,7 +466,7 @@ export function compileAdvancedDeckCatalogMatcher(
     )
       return false;
     if (
-      filters.linkMarkers.length > 0 &&
+      hasMarkers &&
       (card.ratingLabel !== "Link" ||
         !markerRuleMatches(
           card.linkMarkers,
@@ -429,10 +475,7 @@ export function compileAdvancedDeckCatalogMatcher(
         ))
     )
       return false;
-    return (
-      terms.length === 0 ||
-      normalizedTextMatches(card.description.toLowerCase(), terms)
-    );
+    return !hasTerms || normalizedTextMatches(lowerDescriptionOf(card), terms);
   };
 }
 

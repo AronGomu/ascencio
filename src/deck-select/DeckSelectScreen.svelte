@@ -108,11 +108,41 @@
   let hoverList: DecklistView | null = null;
   /** Resting content for the library dock and both duel-start seats. */
   let restToken = 0;
+  let restKey: string | null = null;
   let restList: DecklistView | null = null;
   let playerRestToken = 0;
+  let playerRestKey: string | null = null;
   let playerRestList: DecklistView | null = null;
   let opponentRestToken = 0;
+  let opponentRestKey: string | null = null;
   let opponentRestList: DecklistView | null = null;
+  const loaderCache: {
+    hoverResolve: ((key: string) => Promise<DecklistView | null>) | null;
+    hoverKey: string | null;
+    hoverActive: boolean;
+    restResolve: ((key: string) => Promise<DecklistView | null>) | null;
+    restKey: string | null;
+    restActive: boolean;
+    playerResolve: ((key: string) => Promise<DecklistView | null>) | null;
+    playerKey: string | null;
+    playerActive: boolean;
+    opponentResolve: ((key: string) => Promise<DecklistView | null>) | null;
+    opponentKey: string | null;
+    opponentActive: boolean;
+  } = {
+    hoverResolve: null,
+    hoverKey: null,
+    hoverActive: false,
+    restResolve: null,
+    restKey: null,
+    restActive: false,
+    playerResolve: null,
+    playerKey: null,
+    playerActive: false,
+    opponentResolve: null,
+    opponentKey: null,
+    opponentActive: false,
+  };
   let artToken = 0;
   let art: {
     readonly code: number;
@@ -211,12 +241,13 @@
   $: activeKey =
     seat === "opponent" ? (opponentDeck?.key ?? null) : selectedKey;
 
+  $: trimmedFilter = filter.trim().toLocaleLowerCase();
   $: ranked = orderDeckTiles(
-    tiles.filter((candidate) =>
-      candidate.name
-        .toLocaleLowerCase()
-        .includes(filter.trim().toLocaleLowerCase()),
-    ),
+    trimmedFilter.length === 0
+      ? tiles
+      : tiles.filter((candidate) =>
+          candidate.name.toLocaleLowerCase().includes(trimmedFilter),
+        ),
     sort,
   );
   /* One column on a phone, so the current pick would scroll out of reach while
@@ -321,20 +352,27 @@
     closeCompactMenu();
   }
 
-  /* The grid cell the pointer is inside, found by position: the tiles are the
-     grid's own children in `shown` order, so the cell containing the event's
-     target names the deck without reaching into the tile's markup. */
+  /* The grid cell the pointer is inside, found by climbing directly to the
+     tile child of the grid in O(depth) and reading its key attribute instead
+     of allocating and linearly scanning `grid.children`. */
   function cellAt(target: EventTarget | null): {
     key: string;
     cell: HTMLElement;
   } | null {
     if (grid === null || !(target instanceof Node)) return null;
-    const cells = [...grid.children];
-    const index = cells.findIndex((candidate) => candidate.contains(target));
-    const key = shown[index]?.key;
-    const cell = cells[index];
-    if (key === undefined || !(cell instanceof HTMLElement)) return null;
-    return { key, cell };
+    let node: HTMLElement | null =
+      target instanceof HTMLElement ? target : target.parentElement;
+    while (node !== null && node.parentElement !== grid) {
+      node = node.parentElement;
+    }
+    if (node === null) return null;
+    const key =
+      node.dataset.deckKey ??
+      (node.dataset.cy?.startsWith("deck-tile-")
+        ? node.dataset.cy.slice("deck-tile-".length)
+        : undefined);
+    if (key === undefined) return null;
+    return { key, cell: node };
   }
 
   /* `pointerenter` and `pointerleave` do not bubble, so the grid listens for
@@ -373,6 +411,15 @@
     key: string | null,
     active: boolean,
   ): Promise<void> {
+    if (
+      resolve === loaderCache.hoverResolve &&
+      key === loaderCache.hoverKey &&
+      active === loaderCache.hoverActive
+    )
+      return;
+    loaderCache.hoverResolve = resolve;
+    loaderCache.hoverKey = key;
+    loaderCache.hoverActive = active;
     const token = ++hoverToken;
     if (!active || resolve === null || key === null) {
       hoverList = null;
@@ -399,6 +446,7 @@
 
   function clearPreview(): void {
     hoverToken += 1;
+    loaderCache.hoverKey = null;
     hoverKey = null;
     hoverList = null;
     hideArt();
@@ -409,9 +457,25 @@
     key: string | null,
     active: boolean,
   ): Promise<void> {
+    if (
+      resolve === loaderCache.restResolve &&
+      key === loaderCache.restKey &&
+      active === loaderCache.restActive
+    )
+      return;
+    loaderCache.restResolve = resolve;
+    loaderCache.restKey = key;
+    loaderCache.restActive = active;
     const token = ++restToken;
-    restList = null;
-    if (!active || resolve === null || key === null) return;
+    if (!active || resolve === null || key === null) {
+      restKey = null;
+      restList = null;
+      return;
+    }
+    if (key !== restKey) {
+      restKey = key;
+      restList = null;
+    }
     try {
       const resolved = await resolve(key);
       if (token === restToken) restList = resolved;
@@ -425,9 +489,25 @@
     key: string | null,
     active: boolean,
   ): Promise<void> {
+    if (
+      resolve === loaderCache.playerResolve &&
+      key === loaderCache.playerKey &&
+      active === loaderCache.playerActive
+    )
+      return;
+    loaderCache.playerResolve = resolve;
+    loaderCache.playerKey = key;
+    loaderCache.playerActive = active;
     const token = ++playerRestToken;
-    playerRestList = null;
-    if (!active || resolve === null || key === null) return;
+    if (!active || resolve === null || key === null) {
+      playerRestKey = null;
+      playerRestList = null;
+      return;
+    }
+    if (key !== playerRestKey) {
+      playerRestKey = key;
+      playerRestList = null;
+    }
     try {
       const resolved = await resolve(key);
       if (token === playerRestToken) playerRestList = resolved;
@@ -441,9 +521,25 @@
     key: string | null,
     active: boolean,
   ): Promise<void> {
+    if (
+      resolve === loaderCache.opponentResolve &&
+      key === loaderCache.opponentKey &&
+      active === loaderCache.opponentActive
+    )
+      return;
+    loaderCache.opponentResolve = resolve;
+    loaderCache.opponentKey = key;
+    loaderCache.opponentActive = active;
     const token = ++opponentRestToken;
-    opponentRestList = null;
-    if (!active || resolve === null || key === null) return;
+    if (!active || resolve === null || key === null) {
+      opponentRestKey = null;
+      opponentRestList = null;
+      return;
+    }
+    if (key !== opponentRestKey) {
+      opponentRestKey = key;
+      opponentRestList = null;
+    }
     try {
       const resolved = await resolve(key);
       if (token === opponentRestToken) opponentRestList = resolved;

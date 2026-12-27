@@ -2,7 +2,6 @@
   import type { CardImageSource } from "../../cards/images/index.ts";
   export let images: CardImageSource | null = null;
   import { tick } from "svelte";
-  import { SvelteMap } from "svelte/reactivity";
   import type {
     DeckRecord,
     DeckValidationIssue,
@@ -25,6 +24,7 @@
   export let catalog: ReadonlyMap<number, DeckBuilderCardView>;
   export let ruleset: PinnedDeckRuleset;
   export let ownership: CardOwnership = unlimitedCardOwnership();
+  export let copies: ReadonlyMap<number, number> | null = null;
   export let selectedCode: number | null = null;
   export let picked: PickedCard | null = null;
   export let onselect: (
@@ -63,7 +63,7 @@
   const DECK_ZONES = ["main", "extra", "side"] as const;
 
   let collapsedZones = { main: false, extra: false, side: true };
-  $: totalCopies = countCopies(deck);
+  $: totalCopies = copies ?? countCopies(deck);
   $: mainIssues = issuesForZone("main", deck);
   $: extraIssues = issuesForZone("extra", deck);
   $: sideIssues = issuesForZone("side", deck);
@@ -117,9 +117,20 @@
   }
 
   function countCopies(value: DeckRecord): ReadonlyMap<number, number> {
-    const counts = new SvelteMap<number, number>();
-    for (const code of [...value.main, ...value.extra, ...value.side])
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity -- immutable snapshot fallback when host omits copies
+    const counts = new Map<number, number>();
+    for (let i = 0; i < value.main.length; i++) {
+      const code = value.main[i]!;
       counts.set(code, (counts.get(code) ?? 0) + 1);
+    }
+    for (let i = 0; i < value.extra.length; i++) {
+      const code = value.extra[i]!;
+      counts.set(code, (counts.get(code) ?? 0) + 1);
+    }
+    for (let i = 0; i < value.side.length; i++) {
+      const code = value.side[i]!;
+      counts.set(code, (counts.get(code) ?? 0) + 1);
+    }
     return counts;
   }
 </script>

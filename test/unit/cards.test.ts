@@ -134,11 +134,10 @@ it("Mapping parity: normal/XYZ/link/spell/trap labels, stats and race conversion
     ...mapDeckBuilderCard(record),
     imageUrl: null,
   })).sort((a, b) => a.code - b.code);
-  expect(
-    [...cardsDeckCatalog(createCards(definitions()))].sort(
-      (a, b) => a.code - b.code,
-    ),
-  ).toEqual(expected);
+  const cards = createCards(definitions());
+  const first = cardsDeckCatalog(cards);
+  expect([...first].sort((a, b) => a.code - b.code)).toEqual(expected);
+  expect(cardsDeckCatalog(cards)).toBe(first);
 });
 
 it("Ownership preserved: Story collection has 1 copy; deck asks 2", () => {

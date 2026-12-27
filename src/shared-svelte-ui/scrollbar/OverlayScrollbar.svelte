@@ -15,6 +15,10 @@
   let thumbElement: HTMLDivElement;
   let observedScrollElement: HTMLElement | null = null;
   let observer: ResizeObserver | null = null;
+  let rafId: number | null = null;
+  let syncQueued = false;
+  let cachedReverse: boolean | null = null;
+  let cachedInlineFlexDirection: string | null = null;
   let hidden = true;
   let thumbSize = 0;
   let thumbOffset = 0;
@@ -30,37 +34,100 @@
 
   onDestroy(disconnect);
 
+  function cancelPendingSync(): void {
+    syncQueued = false;
+    if (rafId !== null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(rafId);
+    }
+    rafId = null;
+  }
+
+  function scheduleMicrotaskSync(): void {
+    if (observedScrollElement === null || syncQueued) return;
+    syncQueued = true;
+    void tick().then(() => {
+      if (!syncQueued) return;
+      syncQueued = false;
+      sync();
+    });
+  }
+
+  function scheduleFrameSync(): void {
+    if (observedScrollElement === null || rafId !== null) return;
+    if (typeof requestAnimationFrame === "function") {
+      rafId = requestAnimationFrame(() => {
+        rafId = null;
+        sync();
+      });
+    } else {
+      scheduleMicrotaskSync();
+    }
+  }
+
+  function handleResize(): void {
+    cachedReverse = null;
+    scheduleFrameSync();
+  }
+
+  function handleObserverResize(): void {
+    cachedReverse = null;
+    sync();
+  }
+
   function synchronizeContent(key: string | number): void {
     String(key);
-    void tick().then(sync);
+    scheduleMicrotaskSync();
   }
 
   function reconnect(element: HTMLElement | null): void {
     if (element === observedScrollElement) return;
     disconnect();
     observedScrollElement = element;
+    cachedReverse = null;
+    cachedInlineFlexDirection = null;
     if (element === null) return;
     element.addEventListener("scroll", sync, { passive: true });
-    window.addEventListener("resize", sync, { passive: true });
+    window.addEventListener("resize", handleResize, { passive: true });
     if (typeof ResizeObserver !== "undefined") {
-      observer = new ResizeObserver(sync);
+      observer = new ResizeObserver(handleObserverResize);
       observer.observe(element);
     }
     void tick().then(() => {
+      if (observedScrollElement !== element) return;
       if (trackElement !== undefined) observer?.observe(trackElement);
       sync();
     });
   }
 
   function disconnect(): void {
+    cancelPendingSync();
     observedScrollElement?.removeEventListener("scroll", sync);
-    window.removeEventListener("resize", sync);
+    window.removeEventListener("resize", handleResize);
     observer?.disconnect();
     observer = null;
     observedScrollElement = null;
+    cachedReverse = null;
+    cachedInlineFlexDirection = null;
     if (drag !== null && thumbElement !== undefined)
       thumbElement.releasePointerCapture?.(drag.pointerId);
     drag = null;
+  }
+
+  function isReversed(element: HTMLElement): boolean {
+    if (axis !== "horizontal") return false;
+    const inlineDirection = element.style.flexDirection;
+    if (
+      cachedReverse !== null &&
+      inlineDirection === cachedInlineFlexDirection
+    ) {
+      return cachedReverse;
+    }
+    cachedInlineFlexDirection = inlineDirection;
+    cachedReverse =
+      inlineDirection !== ""
+        ? inlineDirection === "row-reverse"
+        : getComputedStyle(element).flexDirection === "row-reverse";
+    return cachedReverse;
   }
 
   function values() {
@@ -75,9 +142,7 @@
         ? trackElement.clientWidth
         : trackElement.clientHeight;
     const track = measuredTrack > 0 ? measuredTrack : viewport;
-    const reverse =
-      axis === "horizontal" &&
-      getComputedStyle(element).flexDirection === "row-reverse";
+    const reverse = isReversed(element);
     const rawScroll =
       axis === "horizontal" ? element.scrollLeft : element.scrollTop;
     const scrollTravel = Math.max(0, content - viewport);
@@ -99,21 +164,26 @@
   }
 
   function sync(): void {
+    cancelPendingSync();
     const current = values();
     if (current === null) return;
-    hidden = current.content <= current.viewport || current.track <= 0;
-    thumbSize =
+    const nextHidden =
+      current.content <= current.viewport || current.track <= 0;
+    const nextThumbSize =
       current.content > 0
         ? Math.min(
             current.track,
             current.track * (current.viewport / current.content),
           )
         : current.track;
-    const trackTravel = Math.max(0, current.track - thumbSize);
-    thumbOffset =
+    const trackTravel = Math.max(0, current.track - nextThumbSize);
+    const nextThumbOffset =
       current.scrollTravel > 0
         ? (current.scroll / current.scrollTravel) * trackTravel
         : 0;
+    if (nextHidden !== hidden) hidden = nextHidden;
+    if (nextThumbSize !== thumbSize) thumbSize = nextThumbSize;
+    if (nextThumbOffset !== thumbOffset) thumbOffset = nextThumbOffset;
   }
 
   /* The thumb travels along its own axis, which a portrait phone turns a

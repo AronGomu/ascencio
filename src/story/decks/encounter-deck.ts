@@ -10,7 +10,11 @@
    empty or unrelated catalog calls installed cards missing, so every caller
    derives the catalog from that same exact content set. */
 
-import type { Cards } from "../../cards/index.ts";
+import {
+  cardCode,
+  type CardDefinition,
+  type Cards,
+} from "../../cards/index.ts";
 import { cardsDeckCatalog } from "../../decks/catalog/index.ts";
 import {
   catalogByCode,
@@ -37,7 +41,22 @@ export async function encounterDeck(
 ): Promise<ValidatedDeckSnapshot | null> {
   const chosen = state.decks.find(({ id }) => id === state.defaultDeckId);
   if (chosen === undefined) return null;
-  const catalog = catalogByCode(cardsDeckCatalog(cards));
+  const definitions: CardDefinition[] = [];
+  const seen = new Set<number>();
+  for (const zone of [chosen.main, chosen.extra, chosen.side]) {
+    for (const code of zone) {
+      if (seen.has(code)) continue;
+      seen.add(code);
+      if (!Number.isSafeInteger(code) || code <= 0) continue;
+      const definition = cards.get(cardCode(code));
+      if (definition !== undefined) definitions.push(definition);
+    }
+  }
+  const subsetCards: Cards = {
+    get: (code) => cards.get(code),
+    all: () => definitions,
+  };
+  const catalog = catalogByCode(cardsDeckCatalog(subsetCards));
   /* A reader over the save rather than the story's own `DeckRepository`: this
      resolves one deck and writes nothing, and the repository's other half is a
      dispatch-and-persist loop no read has any business holding. */

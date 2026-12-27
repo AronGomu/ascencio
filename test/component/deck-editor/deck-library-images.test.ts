@@ -9,6 +9,7 @@ import { cleanup, fireEvent, render, waitFor } from "@testing-library/svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import DeckLibrary from "../../../src/deck-editor/components/DeckLibrary.svelte";
 import DeckEditorApp from "../../../src/deck-editor/DeckEditorApp.svelte";
+import { createDeckLibraryImages } from "../../../src/deck-editor/cards/deck-library-images.ts";
 import type {
   CardImageLease,
   CardImageSource,
@@ -360,5 +361,75 @@ describe("Deck Library source-backed image ownership", () => {
     expect(
       document.querySelector('[data-cy="deck-select-card-art-float"]'),
     ).toBeNull();
+  });
+
+  it("coalesces burst cover resolutions and avoids remounting the docked decklist on unrelated covers", async () => {
+    const published = vi.fn();
+    const images = createDeckLibraryImages(published, vi.fn());
+    const source: CardImageSource = {
+      acquire: vi.fn(async (code, variant) => {
+        const url = `blob:burst-${variant}-${code}`;
+        return {
+          url,
+          subscribe(listener: (value: string) => void) {
+            listener(url);
+            return () => undefined;
+          },
+          release: vi.fn(),
+        };
+      }),
+    };
+    const burstCodes = [...prototypeCatalogMap.keys()].slice(0, 8);
+    images.synchronize(source, burstCodes, []);
+    await waitFor(() =>
+      expect(published).toHaveBeenLastCalledWith(
+        expect.objectContaining({ size: 8 }),
+      ),
+    );
+    // Synchronous lease.subscribe initial callbacks must not double-publish.
+    expect(published.mock.calls.length).toBeLessThanOrEqual(2);
+    images.dispose();
+
+    const pendingCovers = new Map<
+      number,
+      ReturnType<typeof Promise.withResolvers<CardImageLease | null>>
+    >();
+    const librarySource: CardImageSource = {
+      acquire: vi.fn((code, variant) => {
+        if (variant === "cropped" && code === B) {
+          const deferred = Promise.withResolvers<CardImageLease | null>();
+          pendingCovers.set(code, deferred);
+          return deferred.promise;
+        }
+        return Promise.resolve({
+          url: `blob:lib-${variant}-${code}`,
+          release: vi.fn(),
+        });
+      }),
+    };
+    render(DeckLibrary, {
+      decks,
+      catalog,
+      images: librarySource,
+      ...callbacks,
+    });
+    await fireEvent.click(cy("deck-tile-press-a"));
+    await waitFor(() =>
+      expect(
+        document.querySelector('[data-cy="deck-select-docked-list"]'),
+      ).not.toBeNull(),
+    );
+    const panelBefore = cy("deck-select-docked-list");
+    pendingCovers.get(B)!.resolve({
+      url: `blob:lib-cropped-${B}`,
+      release: vi.fn(),
+    });
+    await waitFor(() =>
+      expect(cy("deck-tile-art-b").getAttribute("src")).toBe(
+        `blob:lib-cropped-${B}`,
+      ),
+    );
+    // Unrelated deck B cover resolving must not unmount/remount deck A's panel.
+    expect(cy("deck-select-docked-list")).toBe(panelBefore);
   });
 });

@@ -21,6 +21,21 @@ export type ResidentAssetReader = (
   signal: AbortSignal,
 ) => Promise<QueryMap["asset"]>;
 
+export type ConditionalAssetReader = (
+  packageId: PackageId,
+  mapping: MediaMapping,
+  signal: AbortSignal,
+  ifNoneMatch?: string | null,
+) => Promise<
+  | { readonly kind: "not-modified"; readonly revision: string }
+  | {
+      readonly kind: "asset";
+      readonly asset: NonNullable<QueryMap["asset"]>;
+      readonly revision: string | null;
+    }
+  | { readonly kind: "missing" }
+>;
+
 const EMPTY_NUMBERS: readonly number[] = Object.freeze([]);
 const EMPTY_STRINGS: readonly string[] = Object.freeze([]);
 const RACE_PATTERN = /^(0|[1-9][0-9]*)$/;
@@ -31,7 +46,6 @@ function isAscii(value: string): boolean {
   }
   return true;
 }
-
 interface Catalog {
   readonly cards: ReadonlyMap<string, QueryMap["cards"]>;
   readonly search: ReadonlyMap<
@@ -316,6 +330,7 @@ function createCatalogQueries(
     mapping: MediaMapping,
     signal: AbortSignal,
   ) => Promise<string | null>,
+  readMedia?: ConditionalAssetReader,
 ): ContentQueries {
   const { byId, merged, perPack, media, cardOwners, setOwners, libraryConfig } =
     state;
@@ -329,33 +344,56 @@ function createCatalogQueries(
     const mapping = media.get(packageId)?.get(logical);
     return mapping ? assets(packageId, mapping, signal) : null;
   }
+  function resolveMediaTarget(
+    request: Extract<ContentQuery, { kind: "asset" | "set-image" }>,
+  ): { owner: PackageId; logical: string; mapping: MediaMapping } | null {
+    let owner: PackageId | undefined;
+    let logical: string | undefined;
+    if (request.kind === "asset") {
+      const match = /^cards\/(?:full|cropped)\/([0-9]+)\.jpg$/.exec(
+        request.path,
+      );
+      owner =
+        request.packageId === "card-library" && match
+          ? (cardOwners.get(Number(match[1])) ?? request.packageId)
+          : request.packageId;
+      logical = request.path;
+    } else {
+      owner = setOwners.get(request.setId);
+      logical = owner
+        ? byId.get(owner)?.setImages.get(request.setId)
+        : undefined;
+    }
+    const mapping =
+      owner && logical ? media.get(owner)?.get(logical) : undefined;
+    return owner && logical && mapping ? { owner, logical, mapping } : null;
+  }
   return {
     ...(revision
       ? ({
           async mediaRevision(request, signal) {
             signal.throwIfAborted();
-            let owner: PackageId | undefined;
-            let logical: string | undefined;
-            if (request.kind === "asset") {
-              const match = /^cards\/(?:full|cropped)\/([0-9]+)\.jpg$/.exec(
-                request.path,
-              );
-              owner =
-                request.packageId === "card-library" && match
-                  ? (cardOwners.get(Number(match[1])) ?? request.packageId)
-                  : request.packageId;
-              logical = request.path;
-            } else {
-              owner = setOwners.get(request.setId);
-              logical = owner
-                ? byId.get(owner)?.setImages.get(request.setId)
-                : undefined;
-            }
-            const mapping =
-              owner && logical ? media.get(owner)?.get(logical) : undefined;
-            return owner && mapping ? revision(owner, mapping, signal) : null;
+            const target = resolveMediaTarget(request);
+            return target
+              ? revision(target.owner, target.mapping, signal)
+              : null;
           },
         } satisfies Pick<ContentQueries, "mediaRevision">)
+      : {}),
+    ...(readMedia
+      ? ({
+          async readMedia(request, signal, ifNoneMatch) {
+            signal.throwIfAborted();
+            const target = resolveMediaTarget(request);
+            if (!target) return { kind: "missing" };
+            const retained = executable.get(
+              `${target.owner}:${target.logical}`,
+            );
+            if (retained)
+              return { kind: "asset", asset: retained, revision: "retained" };
+            return readMedia(target.owner, target.mapping, signal, ifNoneMatch);
+          },
+        } satisfies Pick<ContentQueries, "readMedia">)
       : {}),
     async query<Q extends ContentQuery>(
       request: Q,
@@ -464,12 +502,14 @@ export function createSnapshotCatalog(
     mapping: MediaMapping,
     signal: AbortSignal,
   ) => Promise<string | null>,
+  readMedia?: ConditionalAssetReader,
 ): ContentQueries {
   return createCatalogQueries(
     prepareCatalogState(packs),
     assets,
     executable,
     revision,
+    readMedia,
   );
 }
 function normalize(value: string): string {

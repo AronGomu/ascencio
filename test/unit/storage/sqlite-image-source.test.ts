@@ -257,3 +257,82 @@ it("keeps a missing cropped illustration missing even when full art exists", asy
   lease?.release();
   source.close();
 });
+
+it("throttles concurrent fetches to at most 8 and evicts aborted queued requests before fetch", async () => {
+  let created = 0;
+  vi.spyOn(URL, "createObjectURL").mockImplementation(
+    () => `blob:${++created}`,
+  );
+  vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+  let inFlight = 0;
+  let peakInFlight = 0;
+  const pending: Array<
+    ReturnType<typeof deferred<StorageResult<QueryMap["asset"]>>>
+  > = [];
+  const query = vi.fn(() => {
+    inFlight++;
+    peakInFlight = Math.max(peakInFlight, inFlight);
+    const p = deferred<StorageResult<QueryMap["asset"]>>();
+    pending.push(p);
+    return p.promise.finally(() => {
+      inFlight--;
+    });
+  });
+  const source = createSqliteCardImageSource(contentQuery(query));
+  const controllers = Array.from({ length: 24 }, () => new AbortController());
+  const promises = controllers.map((controller, i) =>
+    source.acquire(cardCode(i + 1), "cropped", controller.signal),
+  );
+
+  expect(query).toHaveBeenCalledTimes(8);
+  expect(peakInFlight).toBe(8);
+
+  // Abort 12 queued items (indices 8..19) before wave 1 resolves.
+  for (let i = 8; i < 20; i++) controllers[i]!.abort();
+  await Promise.all(
+    promises
+      .slice(8, 20)
+      .map((p) => expect(p).rejects.toMatchObject({ name: "AbortError" })),
+  );
+
+  // Resolve wave 1 -> only the 4 surviving queued items (20..23) should start!
+  for (const p of pending.splice(0)) p.resolve(ok(asset(16)));
+  await vi.waitFor(() => expect(pending).toHaveLength(4));
+  expect(query).toHaveBeenCalledTimes(12);
+  expect(peakInFlight).toBe(8);
+  for (const p of pending.splice(0)) p.resolve(ok(asset(16)));
+
+  const surviving = await Promise.all([
+    ...promises.slice(0, 8),
+    ...promises.slice(20),
+  ]);
+  expect(surviving.every((lease) => lease !== null)).toBe(true);
+  for (const lease of surviving) lease?.release();
+  source.close();
+});
+
+it("evicts strictly least-recently-used unleased entries after re-lease promotion", async () => {
+  let created = 0;
+  vi.spyOn(URL, "createObjectURL").mockImplementation(
+    () => `blob:${++created}`,
+  );
+  const revoke = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+  const query = vi.fn(async () => ok(asset(25 * 1024 * 1024)));
+  const source = createSqliteCardImageSource(contentQuery(query));
+  const signal = new AbortController().signal;
+
+  const l1 = await source.acquire(cardCode(1), "full", signal);
+  l1?.release(); // unleased: [1] (25 MiB)
+  const l2 = await source.acquire(cardCode(2), "full", signal);
+  l2?.release(); // unleased: [1, 2] (50 MiB)
+
+  // Re-lease card 1 to promote it ahead of card 2 in LRU order!
+  const l1Again = await source.acquire(cardCode(1), "full", signal);
+  l1Again?.release(); // unleased: [2, 1] (50 MiB)
+
+  // Adding card 3 (25 MiB -> 75 MiB > 64 MiB) must evict card 2 (blob:2), NOT card 1 (blob:1)!
+  const l3 = await source.acquire(cardCode(3), "full", signal);
+  l3?.release();
+  expect(revoke).toHaveBeenCalledExactlyOnceWith("blob:2");
+  source.close();
+});

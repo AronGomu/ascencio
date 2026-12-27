@@ -9,16 +9,20 @@ import type {
   QueryMap,
   StorageFailure,
 } from "../../storage/index.ts";
-import { LiveMediaLeases } from "./live-media-leases.ts";
+import {
+  LiveMediaLeases,
+  MediaReadLimiter,
+  toBlobPart,
+} from "./live-media-leases.ts";
 
 const MAXIMUM_UNLEASED_BYTES = 64 * 1024 * 1024;
+const MAX_CONCURRENT_FETCHES = 8;
 
 interface CacheEntry {
   readonly path: string;
   readonly url: string;
   readonly bytes: number;
   leases: number;
-  lastUsed: number;
   revoked: boolean;
 }
 
@@ -65,15 +69,19 @@ type ImageQuery = Extract<
 export class SqliteImageLeasePool {
   readonly #live: LiveMediaLeases | null;
   readonly #content: ContentQueries;
+  readonly #limiter = new MediaReadLimiter(MAX_CONCURRENT_FETCHES);
   readonly #cache = new Map<string, CacheEntry>();
+  readonly #unleased = new Map<string, CacheEntry>();
   readonly #pending = new Map<string, PendingRead>();
   #unleasedBytes = 0;
-  #sequence = 0;
   #closed = false;
 
   constructor(content: ContentQueries) {
     this.#content = content;
-    this.#live = content.mediaRevision ? new LiveMediaLeases(content) : null;
+    this.#live =
+      content.mediaRevision || content.readMedia
+        ? new LiveMediaLeases(content)
+        : null;
   }
 
   async acquire(
@@ -137,6 +145,7 @@ export class SqliteImageLeasePool {
     this.#pending.clear();
     for (const entry of this.#cache.values()) this.#revoke(entry);
     this.#cache.clear();
+    this.#unleased.clear();
     this.#unleasedBytes = 0;
   }
 
@@ -145,12 +154,15 @@ export class SqliteImageLeasePool {
     request: ImageQuery,
     signal: AbortSignal,
   ): Promise<CacheEntry | null> {
-    const result = await this.#content.query(request, signal);
-    if (result.kind === "failed") throw storageError(result.error);
+    const result = await this.#limiter.run(signal, () =>
+      this.#content.query(request, signal),
+    );
     throwIfAborted(signal);
+    if (result === undefined) throw abortError();
+    if (result.kind === "failed") throw storageError(result.error);
     const asset = result.value as QueryMap["asset"];
     if (asset === null) return null;
-    const blob = new Blob([asset.bytes.slice()], { type: asset.mime });
+    const blob = new Blob([toBlobPart(asset.bytes)], { type: asset.mime });
     throwIfAborted(signal);
     if (this.#closed) throw abortError();
     const entry: CacheEntry = {
@@ -158,10 +170,10 @@ export class SqliteImageLeasePool {
       url: URL.createObjectURL(blob),
       bytes: asset.bytes.byteLength,
       leases: 0,
-      lastUsed: ++this.#sequence,
       revoked: false,
     };
     this.#cache.set(key, entry);
+    this.#unleased.set(key, entry);
     this.#unleasedBytes += entry.bytes;
     return entry;
   }
@@ -169,9 +181,9 @@ export class SqliteImageLeasePool {
   #lease(entry: CacheEntry): CardImageLease {
     if (entry.revoked || this.#closed)
       throw new Error("SQLITE_IMAGE_SOURCE_CLOSED");
-    if (entry.leases === 0) this.#unleasedBytes -= entry.bytes;
+    if (entry.leases === 0 && this.#unleased.delete(entry.path))
+      this.#unleasedBytes -= entry.bytes;
     entry.leases += 1;
-    entry.lastUsed = ++this.#sequence;
     let released = false;
     return Object.freeze({
       url: entry.url,
@@ -180,7 +192,8 @@ export class SqliteImageLeasePool {
         released = true;
         entry.leases -= 1;
         if (entry.leases === 0 && !entry.revoked) {
-          entry.lastUsed = ++this.#sequence;
+          this.#unleased.delete(entry.path);
+          this.#unleased.set(entry.path, entry);
           this.#unleasedBytes += entry.bytes;
           this.#trim();
         }
@@ -190,14 +203,7 @@ export class SqliteImageLeasePool {
 
   #trim(): void {
     while (this.#unleasedBytes > MAXIMUM_UNLEASED_BYTES) {
-      let oldest: CacheEntry | undefined;
-      for (const entry of this.#cache.values())
-        if (
-          entry.leases === 0 &&
-          !entry.revoked &&
-          (oldest === undefined || entry.lastUsed < oldest.lastUsed)
-        )
-          oldest = entry;
+      const oldest = this.#unleased.values().next().value;
       if (oldest === undefined) return;
       this.#evict(oldest);
     }
@@ -205,7 +211,7 @@ export class SqliteImageLeasePool {
 
   #evict(entry: CacheEntry): void {
     if (entry.revoked) return;
-    if (entry.leases === 0) this.#unleasedBytes -= entry.bytes;
+    if (this.#unleased.delete(entry.path)) this.#unleasedBytes -= entry.bytes;
     this.#cache.delete(entry.path);
     this.#revoke(entry);
   }

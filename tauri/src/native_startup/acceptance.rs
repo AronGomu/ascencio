@@ -39,24 +39,25 @@ pub(crate) async fn native_io_trace_media_fixture(
         let mut data = current.data.lock().map_err(|e| e.to_string())?;
         if data.original_media.is_none() {
             // Freeplay's canonical starter cover. The mapping still comes from authenticated memory.
-            let (root, mapping) = data
+            let resolved = data
                 .media
-                .get("card-library:cards/cropped/97590747.jpg")
-                .cloned()
+                .resolve("card-library", "cards/cropped/97590747.jpg")
                 .ok_or("FIXTURE_MEDIA_UNMAPPED")?;
-            let bytes = read_media(&root, &mapping)?;
-            data.original_media = Some((root, mapping, bytes));
+            let bytes = read_media(&resolved)?;
+            data.original_media = Some((resolved, bytes));
         }
-        let (root, mapping, original) = data.original_media.as_ref().unwrap();
-        let dir = cap_std::fs::Dir::open_ambient_dir(root, cap_std::ambient_authority())
+        let (resolved, original) = data.original_media.as_ref().unwrap();
+        let dir = cap_std::fs::Dir::open_ambient_dir(&resolved.root, cap_std::ambient_authority())
             .map_err(|e| e.to_string())?;
         if operation == "delete" {
-            return dir.remove_file(&mapping.path).map_err(|e| e.to_string());
+            return dir
+                .remove_file(resolved.path.as_ref())
+                .map_err(|e| e.to_string());
         }
         let mut options = cap_std::fs::OpenOptions::new();
         options.write(true).create(true).truncate(true);
         let mut file = dir
-            .open_with(&mapping.path, &options)
+            .open_with(resolved.path.as_ref(), &options)
             .map_err(|e| e.to_string())?;
         match operation.as_str() {
             "restore" | "replace" => file.write_all(original),

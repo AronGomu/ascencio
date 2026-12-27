@@ -1,9 +1,11 @@
-import { parseCardDefinitions } from "../../cards/index.ts";
+import { cardCode, type CardDefinition } from "../../cards/index.ts";
 import { mergeCommerce } from "../../modules/index.ts";
 import type { CardLibraryConfig } from "../contracts/package-payloads.ts";
 import type {
   CriticalSnapshot,
+  LocalizedCardText,
   MediaMapping,
+  SnapshotCard,
 } from "../contracts/critical-snapshot.ts";
 import type { PackageId, StorageResult } from "../contracts/package.ts";
 import type {
@@ -18,6 +20,18 @@ export type ResidentAssetReader = (
   mapping: MediaMapping,
   signal: AbortSignal,
 ) => Promise<QueryMap["asset"]>;
+
+const EMPTY_NUMBERS: readonly number[] = Object.freeze([]);
+const EMPTY_STRINGS: readonly string[] = Object.freeze([]);
+const RACE_PATTERN = /^(0|[1-9][0-9]*)$/;
+
+function isAscii(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    if (value.charCodeAt(i) > 0x7f) return false;
+  }
+  return true;
+}
+
 interface Catalog {
   readonly cards: ReadonlyMap<string, QueryMap["cards"]>;
   readonly search: ReadonlyMap<
@@ -27,6 +41,124 @@ interface Catalog {
   readonly scripts: QueryMap["scripts"];
   readonly sets: QueryMap["sets"];
 }
+
+interface RetainedPack {
+  readonly config: CriticalSnapshot["config"];
+  readonly decks: CriticalSnapshot["decks"];
+  readonly opponents: CriticalSnapshot["opponents"];
+  readonly limits: CriticalSnapshot["limits"];
+  readonly stories: CriticalSnapshot["stories"];
+  readonly setImages: ReadonlyMap<string, string>;
+}
+
+interface PreparedCatalogState {
+  readonly byId: ReadonlyMap<PackageId, RetainedPack>;
+  readonly merged: Catalog;
+  readonly perPack: ReadonlyMap<PackageId, Catalog>;
+  readonly media: ReadonlyMap<PackageId, ReadonlyMap<string, MediaMapping>>;
+  readonly cardOwners: ReadonlyMap<number, PackageId>;
+  readonly setOwners: ReadonlyMap<string, PackageId>;
+  readonly libraryConfig: CardLibraryConfig | null;
+}
+
+function requireSafeInt(value: unknown, minimum = 0): number {
+  if (
+    typeof value !== "number" ||
+    !Number.isSafeInteger(value) ||
+    value < minimum
+  )
+    throw new Error("CARDS_INVALID_DEFINITION");
+  return value;
+}
+
+function buildCardDefinition(
+  def: SnapshotCard["definition"],
+  text: LocalizedCardText,
+): CardDefinition {
+  if (def === null || typeof def !== "object" || Array.isArray(def))
+    throw new Error("CARDS_INVALID_DEFINITION");
+  const code = cardCode(requireSafeInt(def.code, 1));
+  if (typeof def.race !== "string" || !RACE_PATTERN.test(def.race))
+    throw new Error("CARDS_INVALID_DEFINITION");
+  if (!Array.isArray(def.setcodes) || !Array.isArray(text.strings))
+    throw new Error("CARDS_INVALID_DEFINITION");
+  let setcodes: readonly number[];
+  if (def.setcodes.length === 0) {
+    setcodes = EMPTY_NUMBERS;
+  } else {
+    const copy = new Array<number>(def.setcodes.length);
+    for (let i = 0; i < def.setcodes.length; i += 1) {
+      copy[i] = requireSafeInt(def.setcodes[i]);
+    }
+    setcodes = Object.freeze(copy);
+  }
+  let strings: readonly string[];
+  if (text.strings.length === 0) {
+    strings = EMPTY_STRINGS;
+  } else {
+    const copy = new Array<string>(text.strings.length);
+    for (let i = 0; i < text.strings.length; i += 1) {
+      const item = text.strings[i];
+      if (typeof item !== "string") throw new Error("CARDS_INVALID_DEFINITION");
+      copy[i] = item;
+    }
+    strings = Object.freeze(copy);
+  }
+  if (typeof text.name !== "string" || typeof text.description !== "string")
+    throw new Error("CARDS_INVALID_DEFINITION");
+  return Object.freeze({
+    code,
+    alias: requireSafeInt(def.alias),
+    setcodes,
+    type: requireSafeInt(def.type),
+    level: requireSafeInt(def.level),
+    attribute: requireSafeInt(def.attribute),
+    race: def.race,
+    attack: requireSafeInt(def.attack, -Number.MAX_SAFE_INTEGER),
+    defense: requireSafeInt(def.defense, -Number.MAX_SAFE_INTEGER),
+    lscale: requireSafeInt(def.lscale),
+    rscale: requireSafeInt(def.rscale),
+    linkMarker: requireSafeInt(def.linkMarker),
+    scope: requireSafeInt(def.scope),
+    name: text.name,
+    description: text.description,
+    strings,
+    images: Object.freeze({
+      full: Object.freeze({ code, variant: "full" }),
+      cropped: Object.freeze({ code, variant: "cropped" }),
+    }),
+  });
+}
+
+function cardDefinitionsEqual(a: CardDefinition, b: CardDefinition): boolean {
+  if (
+    a.code !== b.code ||
+    a.alias !== b.alias ||
+    a.type !== b.type ||
+    a.level !== b.level ||
+    a.attribute !== b.attribute ||
+    a.race !== b.race ||
+    a.attack !== b.attack ||
+    a.defense !== b.defense ||
+    a.lscale !== b.lscale ||
+    a.rscale !== b.rscale ||
+    a.linkMarker !== b.linkMarker ||
+    a.scope !== b.scope ||
+    a.name !== b.name ||
+    a.description !== b.description ||
+    a.setcodes.length !== b.setcodes.length ||
+    a.strings.length !== b.strings.length
+  )
+    return false;
+  for (let i = 0; i < a.setcodes.length; i += 1) {
+    if (a.setcodes[i] !== b.setcodes[i]) return false;
+  }
+  for (let i = 0; i < a.strings.length; i += 1) {
+    if (a.strings[i] !== b.strings[i]) return false;
+  }
+  return true;
+}
+
 function buildCatalog(packs: readonly CriticalSnapshot[]): Catalog {
   const localeRows = new Map<string, Map<number, QueryMap["cards"][number]>>();
   const scripts = new Map<string, QueryMap["scripts"][number]>();
@@ -39,28 +171,20 @@ function buildCatalog(packs: readonly CriticalSnapshot[]): Catalog {
           locale = new Map();
           localeRows.set(text.locale, locale);
         }
-        const definition = parseCardDefinitions([
-          {
-            ...card.definition,
-            name: text.name,
-            description: text.description,
-            strings: text.strings,
-            images: {
-              full: { code: card.definition.code, variant: "full" },
-              cropped: { code: card.definition.code, variant: "cropped" },
-            },
-          },
-        ])[0]!;
+        const definition = buildCardDefinition(card.definition, text);
         const previous = locale.get(definition.code);
-        if (previous && JSON.stringify(previous) !== JSON.stringify(definition))
-          throw new Error("PACKAGE_IDENTITY_CONFLICT");
-        if (!previous) locale.set(definition.code, definition);
+        if (previous) {
+          if (!cardDefinitionsEqual(previous, definition))
+            throw new Error("PACKAGE_IDENTITY_CONFLICT");
+        } else {
+          locale.set(definition.code, definition);
+        }
       }
     for (const script of pack.scripts) {
       const previous = scripts.get(script.name);
       if (previous && previous.source !== script.source)
         throw new Error("PACKAGE_IDENTITY_CONFLICT");
-      scripts.set(script.name, previous ?? script);
+      if (!previous) scripts.set(script.name, script);
     }
     for (const set of pack.sets) {
       const semantic = Object.freeze({
@@ -72,7 +196,7 @@ function buildCatalog(packs: readonly CriticalSnapshot[]): Catalog {
       const previous = sets.get(set.id);
       if (previous && JSON.stringify(previous) !== JSON.stringify(semantic))
         throw new Error("PACKAGE_IDENTITY_CONFLICT");
-      sets.set(set.id, previous ?? semantic);
+      if (!previous) sets.set(set.id, semantic);
     }
   }
   const cards = new Map<string, QueryMap["cards"]>(),
@@ -82,14 +206,15 @@ function buildCatalog(packs: readonly CriticalSnapshot[]): Catalog {
       [...rows.values()].sort((a, b) => a.code - b.code),
     );
     cards.set(locale, ordered);
-    search.set(
-      locale,
-      Object.freeze(
-        ordered
-          .map((c) => ({ name: normalize(c.name), code: c.code }))
-          .sort((a, b) => compare(a.name, b.name) || a.code - b.code),
-      ),
+    const searchEntries = new Array<{ name: string; code: number }>(
+      ordered.length,
     );
+    for (let i = 0; i < ordered.length; i += 1) {
+      const card = ordered[i]!;
+      searchEntries[i] = { name: normalize(card.name), code: card.code };
+    }
+    searchEntries.sort((a, b) => compare(a.name, b.name) || a.code - b.code);
+    search.set(locale, Object.freeze(searchEntries));
   }
   return {
     cards,
@@ -100,46 +225,56 @@ function buildCatalog(packs: readonly CriticalSnapshot[]): Catalog {
     sets: Object.freeze([...sets.values()].sort((a, b) => compare(a.id, b.id))),
   };
 }
-/** Built during startup; all gameplay queries reuse resident objects and indexes. */
-export function createSnapshotCatalog(
+
+/**
+ * Isolate raw snapshot extraction in a separate frame so closures returned by
+ * `createSnapshotCatalog` cannot retain `packs`, `libraries`, or stripped arrays
+ * in V8's shared closure context.
+ */
+function prepareCatalogState(
   packs: readonly CriticalSnapshot[],
-  assets: ResidentAssetReader,
-  executable: ReadonlyMap<string, NonNullable<QueryMap["asset"]>>,
-  revision?: (
-    packageId: PackageId,
-    mapping: MediaMapping,
-    signal: AbortSignal,
-  ) => Promise<string | null>,
-): ContentQueries {
-  const byId = new Map(
-    packs.map((p) => [p.manifest.packageId, { ...p, cards: [], scripts: [] }]),
-  );
-  const libraries = packs
-    .filter((p) => p.manifest.packageType === "card-library")
-    .sort((a, b) => compare(a.manifest.packageId, b.manifest.packageId));
+): PreparedCatalogState {
+  const byId = new Map<PackageId, RetainedPack>();
+  const media = new Map<PackageId, ReadonlyMap<string, MediaMapping>>();
+  const libraries: CriticalSnapshot[] = [];
+  for (const p of packs) {
+    const setImages = new Map<string, string>();
+    for (const set of p.sets) {
+      if (set.imageAssetPath) setImages.set(set.id, set.imageAssetPath);
+    }
+    byId.set(p.manifest.packageId, {
+      config: p.config,
+      decks: p.decks,
+      opponents: p.opponents,
+      limits: p.limits,
+      stories: p.stories,
+      setImages,
+    });
+    const packMedia = new Map<string, MediaMapping>();
+    for (const m of p.media) packMedia.set(m.id, m);
+    media.set(p.manifest.packageId, packMedia);
+    if (p.manifest.packageType === "card-library") libraries.push(p);
+  }
+  libraries.sort((a, b) => compare(a.manifest.packageId, b.manifest.packageId));
   const merged = buildCatalog(libraries);
-  const perPack = new Map(
-    libraries.map((p) => [
+  const perPack = new Map<PackageId, Catalog>();
+  for (const p of libraries) {
+    perPack.set(
       p.manifest.packageId,
       libraries.length === 1 ? merged : buildCatalog([p]),
-    ]),
-  );
-  const media = new Map(
-    packs.map((p) => [
-      p.manifest.packageId,
-      new Map(p.media.map((m) => [m.id, m])),
-    ]),
-  );
+    );
+  }
   const cardOwners = new Map<number, PackageId>(),
     setOwners = new Map<string, PackageId>();
+  const configs: CardLibraryConfig[] = [];
   for (const p of libraries) {
+    configs.push(p.config as CardLibraryConfig);
     for (const c of p.cards)
       if (!cardOwners.has(c.definition.code))
         cardOwners.set(c.definition.code, p.manifest.packageId);
     for (const s of p.sets)
       if (!setOwners.has(s.id)) setOwners.set(s.id, p.manifest.packageId);
   }
-  const configs = libraries.map((p) => p.config as CardLibraryConfig);
   const libraryConfig = configs.length
     ? Object.freeze({
         ...configs[0]!,
@@ -161,6 +296,29 @@ export function createSnapshotCatalog(
         },
       })
     : null;
+  return {
+    byId,
+    merged,
+    perPack,
+    media,
+    cardOwners,
+    setOwners,
+    libraryConfig,
+  };
+}
+
+function createCatalogQueries(
+  state: PreparedCatalogState,
+  assets: ResidentAssetReader,
+  executable: ReadonlyMap<string, NonNullable<QueryMap["asset"]>>,
+  revision?: (
+    packageId: PackageId,
+    mapping: MediaMapping,
+    signal: AbortSignal,
+  ) => Promise<string | null>,
+): ContentQueries {
+  const { byId, merged, perPack, media, cardOwners, setOwners, libraryConfig } =
+    state;
   async function asset(
     packageId: PackageId,
     logical: string,
@@ -190,8 +348,7 @@ export function createSnapshotCatalog(
             } else {
               owner = setOwners.get(request.setId);
               logical = owner
-                ? (byId.get(owner)?.sets.find((s) => s.id === request.setId)
-                    ?.imageAssetPath ?? undefined)
+                ? byId.get(owner)?.setImages.get(request.setId)
                 : undefined;
             }
             const mapping =
@@ -280,12 +437,12 @@ export function createSnapshotCatalog(
         }
         case "set-image": {
           const owner = module ?? setOwners.get(q.setId);
-          const set = owner
-            ? byId.get(owner)?.sets.find((s) => s.id === q.setId)
+          const imageAssetPath = owner
+            ? byId.get(owner)?.setImages.get(q.setId)
             : undefined;
           value =
-            owner && set?.imageAssetPath
-              ? await asset(owner, set.imageAssetPath, signal)
+            owner && imageAssetPath
+              ? await asset(owner, imageAssetPath, signal)
               : null;
           break;
         }
@@ -296,8 +453,29 @@ export function createSnapshotCatalog(
     },
   };
 }
+
+/** Built during startup; all gameplay queries reuse resident objects and indexes. */
+export function createSnapshotCatalog(
+  packs: readonly CriticalSnapshot[],
+  assets: ResidentAssetReader,
+  executable: ReadonlyMap<string, NonNullable<QueryMap["asset"]>>,
+  revision?: (
+    packageId: PackageId,
+    mapping: MediaMapping,
+    signal: AbortSignal,
+  ) => Promise<string | null>,
+): ContentQueries {
+  return createCatalogQueries(
+    prepareCatalogState(packs),
+    assets,
+    executable,
+    revision,
+  );
+}
 function normalize(value: string): string {
-  return value.normalize("NFKC").toLocaleLowerCase("en-US");
+  return isAscii(value)
+    ? value.toLowerCase()
+    : value.normalize("NFKC").toLocaleLowerCase("en-US");
 }
 function compare(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;

@@ -1,5 +1,8 @@
 //! Session-scoped HTTP resources backed by verified startup buffers and media capabilities.
-use super::{cancelled, media_revision, read_media, session, StartupState};
+use super::{
+    cancelled, media_revision, read_media, serve_startup_transfer, session, StartupState,
+    TransferKind,
+};
 use tauri::http::{header, HeaderValue, Method, Request, Response, StatusCode};
 use tauri::{AppHandle, Manager};
 
@@ -174,56 +177,50 @@ fn respond_resource(state: &StartupState, request: Request<Vec<u8>>) -> Response
     let revision = matches!(&resource, Resource::Revision { .. });
     let result = match resource {
         Resource::Metadata | Resource::Engine => {
-            let Ok(data) = current.data.lock() else {
-                return error(StatusCode::INTERNAL_SERVER_ERROR);
+            let (kind, mime) = match resource {
+                Resource::Metadata => (TransferKind::Metadata, "application/json"),
+                _ => (TransferKind::Engine, "application/wasm"),
             };
-            let (buffer, mime) = match resource {
-                Resource::Metadata => (&data.metadata, "application/json"),
-                _ => (&data.engine, "application/wasm"),
-            };
-            let Some(bytes) = buffer.as_ref() else {
-                return error(StatusCode::GONE);
-            };
-            let mut reply = response(
-                StatusCode::OK,
-                mime,
-                if head { Vec::new() } else { bytes.clone() },
-                head,
-            );
-            if head {
-                if let Ok(length) = HeaderValue::from_str(&bytes.len().to_string()) {
-                    reply.headers_mut().insert(header::CONTENT_LENGTH, length);
+            match serve_startup_transfer(&current, kind, head) {
+                Ok((bytes, length)) => {
+                    let mut reply = response(StatusCode::OK, mime, bytes, head);
+                    if head {
+                        if let Ok(length) = HeaderValue::from_str(&length.to_string()) {
+                            reply.headers_mut().insert(header::CONTENT_LENGTH, length);
+                        }
+                    }
+                    reply
                 }
+                Err(status) => error(status),
             }
-            reply
         }
         Resource::Media { package, logical } | Resource::Revision { package, logical } => {
-            let mapping = match current.data.lock() {
-                Ok(data) => data.media.get(&format!("{package}:{logical}")).cloned(),
+            let resolved = match current.data.lock() {
+                Ok(data) => data.media.resolve(package, &logical),
                 Err(_) => return error(StatusCode::INTERNAL_SERVER_ERROR),
             };
             if revision {
-                let value = mapping.and_then(|(root, mapping)| media_revision(&root, &mapping));
+                let value = resolved.and_then(|item| media_revision(&item));
                 let Ok(bytes) = serde_json::to_vec(&value) else {
                     return error(StatusCode::INTERNAL_SERVER_ERROR);
                 };
                 response(StatusCode::OK, "application/json", bytes, head)
             } else {
-                let Some((root, mapping)) = mapping else {
+                let Some(item) = resolved else {
                     return error(StatusCode::NOT_FOUND);
                 };
                 if head {
-                    if media_revision(&root, &mapping).is_none() {
+                    if media_revision(&item).is_none() {
                         return error(StatusCode::NOT_FOUND);
                     }
-                    let mut reply = response(StatusCode::OK, &mapping.mime, Vec::new(), true);
+                    let mut reply = response(StatusCode::OK, &item.mime, Vec::new(), true);
                     reply.headers_mut().remove(header::CONTENT_LENGTH);
                     reply
                 } else {
-                    let Ok(bytes) = read_media(&root, &mapping) else {
+                    let Ok(bytes) = read_media(&item) else {
                         return error(StatusCode::NOT_FOUND);
                     };
-                    response(StatusCode::OK, &mapping.mime, bytes, false)
+                    response(StatusCode::OK, &item.mime, bytes, false)
                 }
             }
         }

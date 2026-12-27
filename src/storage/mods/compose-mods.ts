@@ -16,8 +16,18 @@ import type {
   DiagnosticLocation,
 } from "../contracts/startup-diagnostic.ts";
 import {
-  parseCriticalSnapshot,
+  SNAPSHOT_ARRAY_CAPS,
   SnapshotFailure,
+  validateSnapshotCard,
+  validateSnapshotConfig,
+  validateSnapshotDeck,
+  validateSnapshotLimit,
+  validateSnapshotMedia,
+  validateSnapshotOpponent,
+  validateSnapshotScript,
+  validateSnapshotScriptBytes,
+  validateSnapshotSet,
+  validateSnapshotStory,
 } from "../snapshot/parse-critical-snapshot.ts";
 import { validAssetPath } from "../schema/package-database.ts";
 import { validModId } from "./mod-preferences.ts";
@@ -26,6 +36,16 @@ import type {
   LoadedMod,
   ModManifest,
 } from "./mod-contracts.ts";
+
+type ListKind =
+  | "cards"
+  | "scripts"
+  | "sets"
+  | "decks"
+  | "opponents"
+  | "limits"
+  | "stories"
+  | "media";
 
 export class ModCompositionFailure extends Error {
   readonly diagnostics: readonly StartupDiagnostic[];
@@ -73,18 +93,34 @@ function exact(
   value: unknown,
   keys: readonly string[],
 ): value is Record<string, unknown> {
-  return (
-    !!value &&
-    typeof value === "object" &&
-    !Array.isArray(value) &&
-    Object.keys(value).sort().join() === [...keys].sort().join()
-  );
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const obj = value as Record<string, unknown>;
+  let count = 0;
+  for (const key in obj) {
+    if (Object.hasOwn(obj, key)) count += 1;
+  }
+  if (count !== keys.length) return false;
+  for (let i = 0; i < keys.length; i += 1) {
+    if (!Object.hasOwn(obj, keys[i]!)) return false;
+  }
+  return true;
 }
 function version(value: unknown): value is string {
   return (
     typeof value === "string" &&
     /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/.test(value)
   );
+}
+function entityIdentity(kind: ListKind, row: unknown): string {
+  if (kind === "limits") return String((row as readonly unknown[])[0]);
+  const r = row as Record<string, unknown>;
+  if (kind === "cards") return String((r.definition as { code: number }).code);
+  if (kind === "scripts") return String(r.name);
+  if (kind === "stories") return String(r.contentId);
+  return String(r.id);
+}
+function sortedIndices(indices: ReadonlySet<number>): number[] {
+  return [...indices].sort((a, b) => a - b);
 }
 
 export function validateModManifest(
@@ -285,15 +321,91 @@ export function composeMods(
     a.manifest.id.localeCompare(b.manifest.id),
   ))
     visit(mod);
-  const packs = structuredClone(base) as CriticalSnapshot[];
-  const codes = new Set<number>(
-    base.flatMap((p) => p.cards.map((c) => c.definition.code)),
-  );
+  const packs: CriticalSnapshot[] = [...base];
+  const packIndexById = new Map<string, number>();
+  for (let i = 0; i < packs.length; i += 1) {
+    packIndexById.set(packs[i]!.manifest.packageId, i);
+  }
+  const clonedPacks = new Set<number>();
+  const clonedLists = new Map<number, Set<ListKind>>();
+  const entityIndexes = new Map<
+    number,
+    Partial<Record<ListKind, Map<string, number>>>
+  >();
+  const dirtyConfig = new Set<number>();
+  const dirtyIndices = new Map<
+    number,
+    Partial<Record<ListKind, Set<number>>>
+  >();
+
+  function ensureMutablePack(packIndex: number): Record<string, unknown> {
+    if (!clonedPacks.has(packIndex)) {
+      packs[packIndex] = { ...packs[packIndex]! };
+      clonedPacks.add(packIndex);
+    }
+    return packs[packIndex] as unknown as Record<string, unknown>;
+  }
+
+  function ensureMutableList(packIndex: number, kind: ListKind): unknown[] {
+    const mutablePack = ensureMutablePack(packIndex);
+    let cloned = clonedLists.get(packIndex);
+    if (!cloned) {
+      cloned = new Set<ListKind>();
+      clonedLists.set(packIndex, cloned);
+    }
+    if (!cloned.has(kind)) {
+      mutablePack[kind] = (mutablePack[kind] as readonly unknown[]).slice();
+      cloned.add(kind);
+    }
+    return mutablePack[kind] as unknown[];
+  }
+
+  function getEntityIndex(
+    packIndex: number,
+    kind: ListKind,
+  ): Map<string, number> {
+    let byKind = entityIndexes.get(packIndex);
+    if (!byKind) {
+      byKind = {};
+      entityIndexes.set(packIndex, byKind);
+    }
+    let map = byKind[kind];
+    if (!map) {
+      const list = packs[packIndex]![kind] as readonly unknown[];
+      map = new Map<string, number>();
+      for (let i = 0; i < list.length; i += 1) {
+        map.set(entityIdentity(kind, list[i]), i);
+      }
+      byKind[kind] = map;
+    }
+    return map;
+  }
+
+  function markDirty(packIndex: number, kind: ListKind, idx: number): void {
+    let byKind = dirtyIndices.get(packIndex);
+    if (!byKind) {
+      byKind = {};
+      dirtyIndices.set(packIndex, byKind);
+    }
+    let set = byKind[kind];
+    if (!set) {
+      set = new Set<number>();
+      byKind[kind] = set;
+    }
+    set.add(idx);
+  }
+
+  const codes = new Set<number>();
+  for (let i = 0; i < base.length; i += 1) {
+    const cards = base[i]!.cards;
+    for (let j = 0; j < cards.length; j += 1) {
+      codes.add(cards[j]!.definition.code);
+    }
+  }
   const allocated = new Map<string, number>();
   for (const mod of ordered)
-    for (const e of mod.manifest.entities.filter(
-      (e) => e.kind === "cards" && e.operation === "add",
-    )) {
+    for (const e of mod.manifest.entities) {
+      if (e.kind !== "cards" || e.operation !== "add") continue;
       if (!e.id.startsWith(`${mod.manifest.id}:`))
         fail(
           "MOD_ID_NAMESPACE",
@@ -322,12 +434,20 @@ export function composeMods(
     string,
     { modId: string; packageId: string; id: string }
   >();
+  const ancestorMap = new Map<string, Set<string>>();
+  for (const mod of ordered) {
+    const set = new Set<string>();
+    for (const d of mod.manifest.dependencies) {
+      set.add(d.id);
+      const parentAncestors = ancestorMap.get(d.id);
+      if (parentAncestors) {
+        for (const grand of parentAncestors) set.add(grand);
+      }
+    }
+    ancestorMap.set(mod.manifest.id, set);
+  }
   function ancestors(id: string, target: string): boolean {
-    return mods
-      .get(id)!
-      .manifest.dependencies.some(
-        (d) => d.id === target || ancestors(d.id, target),
-      );
+    return ancestorMap.get(id)?.has(target) ?? false;
   }
   function numberRef(value: unknown, location: DiagnosticLocation): number {
     if (typeof value === "number") return value;
@@ -356,13 +476,15 @@ export function composeMods(
         "Entity files differ from the manifest",
         source(m.id, "mod.json"),
       );
+    const pinnedBaseIds = new Set(m.base.map((pin) => pin.packageId));
     for (const e of m.entities) {
       const location = source(m.id, e.path);
-      const pack = packs.find((p) => p.manifest.packageId === e.packageId);
-      if (!pack)
+      const packIndex = packIndexById.get(e.packageId);
+      if (packIndex === undefined)
         fail("MOD_TARGET_MISSING", `Missing package ${e.packageId}`, location);
+      const pack = packs[packIndex]!;
       if (
-        ["cards", "scripts", "sets"].includes(e.kind) &&
+        (e.kind === "cards" || e.kind === "scripts" || e.kind === "sets") &&
         pack.manifest.packageType !== "card-library"
       )
         fail(
@@ -370,7 +492,7 @@ export function composeMods(
           `${e.kind} must target a card-library module`,
           location,
         );
-      if (!m.base.some((pin) => pin.packageId === e.packageId))
+      if (!pinnedBaseIds.has(e.packageId))
         fail(
           "MOD_BASE_UNDECLARED",
           `Declare the exact base version for ${e.packageId}`,
@@ -404,27 +526,28 @@ export function composeMods(
       let patchFields: unknown;
       if (e.operation === "override" && exact(value, ["fields"])) {
         patchFields = value.fields;
-        const targetCode =
-          allocated.get(e.id) ?? Number(e.id.replace(/^official:/, ""));
-        const original =
-          e.kind === "config"
-            ? pack.config
-            : (pack[e.kind] as readonly unknown[]).find((row) => {
-                const record = row as Record<string, unknown>;
-                return e.kind === "cards"
-                  ? (record.definition as { code: number }).code === targetCode
-                  : e.kind === "scripts"
-                    ? record.name ===
-                      (e.id.startsWith("card:")
-                        ? `c${numberRef(e.id.slice(5), location)}.lua`
-                        : e.id)
-                    : e.kind === "stories"
-                      ? record.contentId === e.id
-                      : e.kind === "limits"
-                        ? (row as readonly unknown[])[0] ===
-                          numberRef(e.id, location)
-                        : record.id === e.id;
-              });
+        let original: unknown;
+        if (e.kind === "config") {
+          original = pack.config;
+        } else {
+          const lookupKey =
+            e.kind === "cards"
+              ? String(
+                  allocated.get(e.id) ?? Number(e.id.replace(/^official:/, "")),
+                )
+              : e.kind === "scripts"
+                ? e.id.startsWith("card:")
+                  ? `c${numberRef(e.id.slice(5), location)}.lua`
+                  : e.id
+                : e.kind === "limits"
+                  ? String(numberRef(e.id, location))
+                  : e.id;
+          const idx = getEntityIndex(packIndex, e.kind).get(lookupKey);
+          original =
+            idx !== undefined
+              ? (pack[e.kind] as readonly unknown[])[idx]
+              : undefined;
+        }
         if (!original)
           fail(
             "MOD_TARGET_MISSING",
@@ -460,28 +583,31 @@ export function composeMods(
             "Expected id, engine definition and localized texts",
             location,
           );
-        const definition = value.definition as Record<string, unknown>;
+        const rawDefinition = value.definition as Record<string, unknown>;
         const code =
           e.operation === "add"
             ? allocated.get(e.id)!
             : (allocated.get(e.id) ?? Number(e.id.replace(/^official:/, "")));
         if (
           e.operation === "add" &&
-          definition.code !== 0 &&
-          definition.code !== code
+          rawDefinition.code !== 0 &&
+          rawDefinition.code !== code
         )
           fail(
             "MOD_CODE_EXPLICIT",
             `Use code 0 or deterministic code ${code}`,
             { ...location, pointer: "/definition/code" },
           );
-        if (e.operation === "override" && definition.code !== code)
+        if (e.operation === "override" && rawDefinition.code !== code)
           fail(
             "MOD_IDENTITY_CHANGED",
             "An override must preserve the official engine code",
             { ...location, pointer: "/definition/code" },
           );
-        definition.code = code;
+        const definition =
+          rawDefinition.code === code
+            ? rawDefinition
+            : { ...rawDefinition, code };
         target = String(code);
         value = { definition, texts: value.texts };
       } else if (e.kind === "scripts") {
@@ -576,37 +702,34 @@ export function composeMods(
             "Config requires an explicit override",
             location,
           );
-        (pack as { config: unknown }).config = value;
+        ensureMutablePack(packIndex).config = value;
+        dirtyConfig.add(packIndex);
       } else {
-        const list = pack[e.kind] as unknown[];
-        const identityOf = (v: unknown): string => {
-          const r = v as Record<string, unknown>;
-          return e.kind === "cards"
-            ? String((r.definition as { code: number }).code)
-            : e.kind === "scripts"
-              ? String(r.name)
-              : e.kind === "stories"
-                ? String(r.contentId)
-                : e.kind === "limits"
-                  ? String((v as unknown[])[0])
-                  : String(r.id);
-        };
-        const index = list.findIndex((row) => identityOf(row) === target);
-        if ((e.operation === "add") === index >= 0)
+        const indexMap = getEntityIndex(packIndex, e.kind);
+        const index = indexMap.get(target);
+        if ((e.operation === "add") === (index !== undefined))
           fail(
             e.operation === "add" ? "MOD_ENTITY_EXISTS" : "MOD_TARGET_MISSING",
             `Invalid ${e.operation} target ${identity}`,
             location,
             previous?.location,
           );
-        if (identityOf(value) !== target)
+        if (entityIdentity(e.kind, value) !== target)
           fail(
             "MOD_IDENTITY_CHANGED",
             `Entity ID must equal ${target}`,
             location,
           );
-        if (index >= 0) list[index] = value;
-        else list.push(value);
+        const list = ensureMutableList(packIndex, e.kind);
+        if (index !== undefined) {
+          list[index] = value;
+          markDirty(packIndex, e.kind, index);
+        } else {
+          const nextIndex = list.length;
+          list.push(value);
+          indexMap.set(target, nextIndex);
+          markDirty(packIndex, e.kind, nextIndex);
+        }
       }
       writers.set(identity, { mod: m.id, location });
       for (const field of fields)
@@ -625,16 +748,14 @@ export function composeMods(
     }
     for (const [index, mapping] of m.media.entries()) {
       const location = source(m.id, "mod.json", `/media/${index}`);
-      const pack = packs.find(
-        (p) => p.manifest.packageId === mapping.packageId,
-      );
-      if (!pack)
+      const packIndex = packIndexById.get(mapping.packageId);
+      if (packIndex === undefined)
         fail(
           "MOD_TARGET_MISSING",
           `Missing media package ${mapping.packageId}`,
           location,
         );
-      if (!m.base.some((pin) => pin.packageId === mapping.packageId))
+      if (!pinnedBaseIds.has(mapping.packageId))
         fail(
           "MOD_BASE_UNDECLARED",
           `Declare the exact base version for ${mapping.packageId}`,
@@ -661,21 +782,25 @@ export function composeMods(
             `Resolution requires dependency ${resolved}`,
             location,
           );
-      const mappings = pack.media as {
-        id: string;
-        path: string;
-        mime: string;
-      }[];
-      const i = mappings.findIndex((x) => x.id === mapping.id);
-      if ((mapping.operation === "add") === i >= 0)
+      const indexMap = getEntityIndex(packIndex, "media");
+      const existing = indexMap.get(mapping.id);
+      if ((mapping.operation === "add") === (existing !== undefined))
         fail(
           "MOD_OPERATION_INVALID",
           `Invalid ${mapping.operation} media target`,
           location,
         );
       const value = { id: mapping.id, path: mapping.path, mime: mapping.mime };
-      if (i >= 0) mappings[i] = value;
-      else mappings.push(value);
+      const mappings = ensureMutableList(packIndex, "media");
+      if (existing !== undefined) {
+        mappings[existing] = value;
+        markDirty(packIndex, "media", existing);
+      } else {
+        const nextIndex = mappings.length;
+        mappings.push(value);
+        indexMap.set(mapping.id, nextIndex);
+        markDirty(packIndex, "media", nextIndex);
+      }
       writers.set(identity, { mod: m.id, location });
       mediaOwners.set(identity, {
         modId: m.id,
@@ -685,9 +810,63 @@ export function composeMods(
     }
   }
   const errors: StartupDiagnostic[] = [];
-  for (const pack of packs) {
+  for (let packIndex = 0; packIndex < packs.length; packIndex += 1) {
+    const dirty = dirtyIndices.get(packIndex);
+    const hasDirtyConfig = dirtyConfig.has(packIndex);
+    if (!hasDirtyConfig && !dirty) continue;
+    const pack = packs[packIndex]!;
     try {
-      parseCriticalSnapshot(pack);
+      if (hasDirtyConfig) validateSnapshotConfig(pack.manifest, pack.config);
+      if (dirty?.cards?.size) {
+        if (pack.cards.length > SNAPSHOT_ARRAY_CAPS.cards)
+          throw new SnapshotFailure("SNAPSHOT_SIZE", "/cards");
+        for (const idx of sortedIndices(dirty.cards))
+          validateSnapshotCard(pack.cards[idx], idx);
+      }
+      if (dirty?.scripts?.size) {
+        if (pack.scripts.length > SNAPSHOT_ARRAY_CAPS.scripts)
+          throw new SnapshotFailure("SNAPSHOT_SIZE", "/scripts");
+        for (const idx of sortedIndices(dirty.scripts))
+          validateSnapshotScript(pack.scripts[idx], idx);
+        validateSnapshotScriptBytes(pack.scripts);
+      }
+      if (dirty?.sets?.size) {
+        if (pack.sets.length > SNAPSHOT_ARRAY_CAPS.sets)
+          throw new SnapshotFailure("SNAPSHOT_SIZE", "/sets");
+        for (const idx of sortedIndices(dirty.sets))
+          validateSnapshotSet(pack.sets[idx], idx);
+      }
+      if (dirty?.decks?.size) {
+        if (pack.decks.length > SNAPSHOT_ARRAY_CAPS.decks)
+          throw new SnapshotFailure("SNAPSHOT_SIZE", "/decks");
+        for (const idx of sortedIndices(dirty.decks))
+          validateSnapshotDeck(pack.decks[idx], idx);
+      }
+      if (dirty?.opponents?.size) {
+        if (pack.opponents.length > SNAPSHOT_ARRAY_CAPS.opponents)
+          throw new SnapshotFailure("SNAPSHOT_SIZE", "/opponents");
+        const deckIds = getEntityIndex(packIndex, "decks");
+        for (const idx of sortedIndices(dirty.opponents))
+          validateSnapshotOpponent(pack.opponents[idx], idx, deckIds);
+      }
+      if (dirty?.limits?.size) {
+        if (pack.limits.length > SNAPSHOT_ARRAY_CAPS.limits)
+          throw new SnapshotFailure("SNAPSHOT_SCHEMA", "/limits");
+        for (const idx of sortedIndices(dirty.limits))
+          validateSnapshotLimit(pack.limits[idx], idx);
+      }
+      if (dirty?.stories?.size) {
+        if (pack.stories.length > SNAPSHOT_ARRAY_CAPS.stories)
+          throw new SnapshotFailure("SNAPSHOT_SIZE", "/stories");
+        for (const idx of sortedIndices(dirty.stories))
+          validateSnapshotStory(pack.stories[idx], idx);
+      }
+      if (dirty?.media?.size) {
+        if (pack.media.length > SNAPSHOT_ARRAY_CAPS.media)
+          throw new SnapshotFailure("SNAPSHOT_SIZE", "/media");
+        for (const idx of sortedIndices(dirty.media))
+          validateSnapshotMedia(pack.media[idx], idx);
+      }
     } catch (error) {
       const pointer = error instanceof SnapshotFailure ? error.pointer : "";
       const [, kind, index, ...suffix] = pointer.split("/");
@@ -736,40 +915,76 @@ export function composeMods(
       );
     }
   }
-  const allCards = new Set<number>(
-      packs.flatMap((p) => p.cards.map((c) => c.definition.code)),
-    ),
-    allScripts = new Set(packs.flatMap((p) => p.scripts.map((s) => s.name)));
-  for (const pack of packs) {
-    for (const deck of pack.decks)
-      for (const code of [...deck.main, ...deck.extra, ...deck.side])
-        if (!allCards.has(code))
-          errors.push(
-            diagnostic(
-              "MOD_REFERENCE_MISSING",
-              `Deck ${deck.id} refers to missing card ${code}`,
-              writers.get(`${pack.manifest.packageId}:decks:${deck.id}`)
-                ?.location ?? {
-                file: `${pack.manifest.packageId}/critical.json`,
-                pointer: "/decks",
-              },
-            ),
-          );
-    for (const set of pack.sets)
-      for (const card of set.cards)
-        if (!allCards.has(card.code))
-          errors.push(
-            diagnostic(
-              "MOD_REFERENCE_MISSING",
-              `Set ${set.id} refers to missing card ${card.code}`,
-              writers.get(`${pack.manifest.packageId}:sets:${set.id}`)
-                ?.location ?? {
-                file: `${pack.manifest.packageId}/critical.json`,
-                pointer: "/sets",
-              },
-            ),
-          );
-    if ("requiredScripts" in pack.config)
+  let cachedAllScripts: Set<string> | null = null;
+  function getAllScripts(): Set<string> {
+    if (!cachedAllScripts) {
+      cachedAllScripts = new Set<string>();
+      for (let i = 0; i < packs.length; i += 1) {
+        const scripts = packs[i]!.scripts;
+        for (let j = 0; j < scripts.length; j += 1) {
+          cachedAllScripts.add(scripts[j]!.name);
+        }
+      }
+    }
+    return cachedAllScripts;
+  }
+  for (let packIndex = 0; packIndex < packs.length; packIndex += 1) {
+    const dirty = dirtyIndices.get(packIndex);
+    const hasDirtyConfig = dirtyConfig.has(packIndex);
+    if (!hasDirtyConfig && !dirty) continue;
+    const pack = packs[packIndex]!;
+    if (dirty?.decks?.size) {
+      for (const idx of sortedIndices(dirty.decks)) {
+        const deck = pack.decks[idx];
+        if (!deck || typeof deck !== "object") continue;
+        for (const zone of [deck.main, deck.extra, deck.side]) {
+          if (!Array.isArray(zone)) continue;
+          for (const code of zone)
+            if (!codes.has(code))
+              errors.push(
+                diagnostic(
+                  "MOD_REFERENCE_MISSING",
+                  `Deck ${deck.id} refers to missing card ${code}`,
+                  writers.get(`${pack.manifest.packageId}:decks:${deck.id}`)
+                    ?.location ?? {
+                    file: `${pack.manifest.packageId}/critical.json`,
+                    pointer: "/decks",
+                  },
+                ),
+              );
+        }
+      }
+    }
+    if (dirty?.sets?.size) {
+      for (const idx of sortedIndices(dirty.sets)) {
+        const set = pack.sets[idx];
+        if (!set || typeof set !== "object" || !Array.isArray(set.cards))
+          continue;
+        for (const card of set.cards)
+          if (!codes.has(card.code))
+            errors.push(
+              diagnostic(
+                "MOD_REFERENCE_MISSING",
+                `Set ${set.id} refers to missing card ${card.code}`,
+                writers.get(`${pack.manifest.packageId}:sets:${set.id}`)
+                  ?.location ?? {
+                  file: `${pack.manifest.packageId}/critical.json`,
+                  pointer: "/sets",
+                },
+              ),
+            );
+      }
+    }
+    if (
+      hasDirtyConfig &&
+      pack.config &&
+      typeof pack.config === "object" &&
+      "requiredScripts" in pack.config &&
+      pack.config.requiredScripts &&
+      Array.isArray(pack.config.requiredScripts.cards) &&
+      Array.isArray(pack.config.requiredScripts.globals)
+    ) {
+      const allScripts = getAllScripts();
       for (const name of [
         ...pack.config.requiredScripts.cards,
         ...pack.config.requiredScripts.globals,
@@ -785,22 +1000,28 @@ export function composeMods(
               },
             ),
           );
-    for (const c of pack.cards)
-      if (
-        writers.has(`${pack.manifest.packageId}:cards:${c.definition.code}`) &&
-        (c.definition.type & 32) !== 0 &&
-        !allScripts.has(`c${c.definition.code}.lua`) &&
-        c.definition.alias === 0
-      )
-        errors.push(
-          diagnostic(
-            "MOD_SCRIPT_MISSING",
-            `Effect card ${c.definition.code} has no script`,
-            writers.get(
-              `${pack.manifest.packageId}:cards:${c.definition.code}`,
-            )!.location,
-          ),
-        );
+    }
+    if (dirty?.cards?.size) {
+      const allScripts = getAllScripts();
+      for (const idx of sortedIndices(dirty.cards)) {
+        const c = pack.cards[idx];
+        if (!c || typeof c !== "object" || !c.definition) continue;
+        if (
+          (c.definition.type & 32) !== 0 &&
+          !allScripts.has(`c${c.definition.code}.lua`) &&
+          c.definition.alias === 0
+        )
+          errors.push(
+            diagnostic(
+              "MOD_SCRIPT_MISSING",
+              `Effect card ${c.definition.code} has no script`,
+              writers.get(
+                `${pack.manifest.packageId}:cards:${c.definition.code}`,
+              )!.location,
+            ),
+          );
+      }
+    }
   }
   if (errors.length) throw new ModCompositionFailure(errors);
   const requiredMods = ordered.map((m) => ({

@@ -53,7 +53,11 @@ async function prepare(
     completed: 0,
     total: 1,
   });
-  const loaded = await loadGameContent(reader, descriptor, signal);
+  const { snapshots, stack, executable, composition } = await loadGameContent(
+    reader,
+    descriptor,
+    signal,
+  );
   progress({
     sessionId: descriptor.sessionId,
     phase: "verification",
@@ -74,7 +78,7 @@ async function prepare(
       throw userData.initializationError ?? new Error(initialized.error.code);
     signal.throwIfAborted();
     const catalog = createSnapshotCatalog(
-      loaded.snapshots,
+      snapshots,
       async (packageId, mapping, accessSignal) => {
         const asset = await reader.media(packageId, mapping, accessSignal);
         const key = `${packageId}:${mapping.id}`;
@@ -85,7 +89,7 @@ async function prepare(
         }
         return asset;
       },
-      loaded.executable,
+      executable,
     );
     progress({
       sessionId: descriptor.sessionId,
@@ -99,7 +103,7 @@ async function prepare(
         "user-state",
         "mod-composition",
       ],
-      composition: loaded.composition,
+      composition,
       content: {
         query: (request, querySignal) =>
           closed
@@ -109,14 +113,14 @@ async function prepare(
       userData,
       packages: {
         current: async () =>
-          closed ? unavailable() : { kind: "ok", value: loaded.stack },
+          closed ? unavailable() : { kind: "ok", value: stack },
         acquireSession: async () =>
           closed
             ? unavailable()
             : {
                 kind: "ok",
                 value: {
-                  generation: loaded.stack.generation,
+                  generation: stack.generation,
                   release: async () => {},
                 },
               },

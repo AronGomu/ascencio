@@ -1,10 +1,25 @@
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
 import type { PackageStack, QueryMap } from "../contracts/storage-client.ts";
-import { parseCriticalSnapshot } from "../snapshot/parse-critical-snapshot.ts";
+import { parseVerifiedCriticalSnapshot } from "../snapshot/parse-critical-snapshot.ts";
 import { orderPackages } from "../schema/package-manifest.ts";
 import type { PreparedContentDescriptor } from "./content-descriptor.ts";
 import type { GameContentReader } from "./game-content-reader.ts";
+
+const textEncoder = new TextEncoder();
+
+async function sha256Hex(bytes: Uint8Array): Promise<string> {
+  const subtle = globalThis.crypto?.subtle;
+  if (subtle && typeof subtle.digest === "function") {
+    const input =
+      bytes.buffer instanceof ArrayBuffer
+        ? (bytes as Uint8Array<ArrayBuffer>)
+        : new Uint8Array(bytes);
+    const digest = await subtle.digest("SHA-256", input);
+    return bytesToHex(new Uint8Array(digest));
+  }
+  return bytesToHex(sha256(bytes));
+}
 
 /** Hash and parse the same startup buffers, before any game session is admitted. */
 export async function loadGameContent(
@@ -17,19 +32,27 @@ export async function loadGameContent(
     reader.read("engine.wasm", signal, descriptor.engineBytes),
   ]);
   signal.throwIfAborted();
-  for (const [bytes, size, expected] of [
-    [metadata, descriptor.metadataBytes, descriptor.metadataSha256],
-    [engine, descriptor.engineBytes, descriptor.engineSha256],
-  ] as const) {
-    if (bytes.byteLength !== size || bytesToHex(sha256(bytes)) !== expected)
-      throw new Error("BASE_HASH_MISMATCH: startup transfer");
-  }
+  if (
+    metadata.byteLength !== descriptor.metadataBytes ||
+    engine.byteLength !== descriptor.engineBytes
+  )
+    throw new Error("BASE_HASH_MISMATCH: startup transfer");
+  const [metadataHash, engineHash] = await Promise.all([
+    sha256Hex(metadata),
+    sha256Hex(engine),
+  ]);
+  signal.throwIfAborted();
+  if (
+    metadataHash !== descriptor.metadataSha256 ||
+    engineHash !== descriptor.engineSha256
+  )
+    throw new Error("BASE_HASH_MISMATCH: startup transfer");
   const value: unknown = JSON.parse(
     new TextDecoder("utf-8", { fatal: true }).decode(metadata),
   );
   if (!Array.isArray(value) || value.length !== descriptor.packages.length)
     throw new Error("BASE_ENVELOPE_INVALID");
-  const snapshots = value.map(parseCriticalSnapshot);
+  const snapshots = value.map(parseVerifiedCriticalSnapshot);
   const graph = orderPackages(
     snapshots.map((snapshot) => snapshot.manifest),
     [],
@@ -62,7 +85,7 @@ export async function loadGameContent(
       "duel-core:engine/vendor-manifest.json",
       {
         mime: "application/json",
-        bytes: new TextEncoder().encode(descriptor.vendorManifest),
+        bytes: textEncoder.encode(descriptor.vendorManifest),
       },
     ],
   ]);
@@ -70,9 +93,7 @@ export async function loadGameContent(
     .map((pack) => `${pack.packageId}:${pack.version}:${pack.sha256}`)
     .sort();
   const composition = {
-    identity: bytesToHex(
-      sha256(new TextEncoder().encode(JSON.stringify(identities))),
-    ),
+    identity: await sha256Hex(textEncoder.encode(JSON.stringify(identities))),
     requiredMods: [],
   };
   return { snapshots, stack, executable, composition };

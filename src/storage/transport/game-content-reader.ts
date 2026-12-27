@@ -3,13 +3,67 @@ import type { MediaMapping } from "../contracts/critical-snapshot.ts";
 import type { PackageId } from "../contracts/package.ts";
 import type { QueryMap } from "../contracts/storage-client.ts";
 
+const DEFAULT_MAX_RETRIES = 3;
+const DEFAULT_BASE_RETRY_DELAY_MS = 50;
+const textEncoder = new TextEncoder();
+
+export interface GameContentReaderOptions {
+  readonly maxRetries?: number;
+  readonly baseRetryDelayMs?: number;
+  readonly fetch?: typeof fetch;
+}
+
+class NonRetryableTransferError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "Error";
+  }
+}
+
+function isRetryableStatus(status: number): boolean {
+  return status === 408 || status === 429 || (status >= 500 && status < 600);
+}
+
+function waitWithAbort(delayMs: number, signal: AbortSignal): Promise<void> {
+  signal.throwIfAborted();
+  if (delayMs <= 0) return Promise.resolve();
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal.reason);
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, delayMs);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 /** One bounded byte transport for Vite and the native content protocol. */
 export class GameContentReader {
   readonly #base: URL;
-  constructor(base: string) {
+  readonly #maxRetries: number;
+  readonly #baseRetryDelayMs: number;
+  readonly #fetch: typeof fetch;
+
+  constructor(base: string, options: GameContentReaderOptions = {}) {
     this.#base = new URL(base, globalThis.location?.href);
     if (!this.#base.pathname.endsWith("/"))
       throw new Error("CONTENT_BASE_INVALID");
+    this.#maxRetries =
+      options.maxRetries !== undefined &&
+      Number.isSafeInteger(options.maxRetries) &&
+      options.maxRetries >= 0
+        ? options.maxRetries
+        : DEFAULT_MAX_RETRIES;
+    this.#baseRetryDelayMs =
+      options.baseRetryDelayMs !== undefined &&
+      Number.isFinite(options.baseRetryDelayMs) &&
+      options.baseRetryDelayMs >= 0
+        ? options.baseRetryDelayMs
+        : DEFAULT_BASE_RETRY_DELAY_MS;
+    this.#fetch = options.fetch ?? globalThis.fetch.bind(globalThis);
   }
 
   async read(
@@ -23,33 +77,82 @@ export class GameContentReader {
       path.split("/").some((part) => !part || part === ".." || part === ".")
     )
       throw new Error("CONTENT_PATH_INVALID");
-    const response = await fetch(new URL(path, this.#base), {
+    const url = new URL(path, this.#base);
+    let lastError: unknown;
+    for (let attempt = 0; attempt <= this.#maxRetries; attempt += 1) {
+      signal.throwIfAborted();
+      try {
+        return await this.#readOnce(url, path, signal, maximum);
+      } catch (error) {
+        if (signal.aborted || error instanceof NonRetryableTransferError)
+          throw error;
+        lastError = error;
+        if (attempt < this.#maxRetries) {
+          await waitWithAbort(this.#baseRetryDelayMs * 2 ** attempt, signal);
+        }
+      }
+    }
+    throw lastError;
+  }
+
+  async #readOnce(
+    url: URL,
+    path: string,
+    signal: AbortSignal,
+    maximum: number,
+  ): Promise<Uint8Array> {
+    const response = await this.#fetch(url, {
       signal,
       cache: "no-store",
       credentials: "omit",
     });
-    if (!response.ok)
-      throw new Error(`CONTENT_HTTP_${response.status}: ${path}`);
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      const message = `CONTENT_HTTP_${response.status}: ${path}`;
+      throw isRetryableStatus(response.status)
+        ? new Error(message)
+        : new NonRetryableTransferError(message);
+    }
     const declared = response.headers.get("content-length");
     if (
       declared !== null &&
       (!/^\d+$/.test(declared) || Number(declared) > maximum)
     ) {
-      await response.body?.cancel();
-      throw new Error(`CONTENT_TOO_LARGE: ${path}`);
+      await response.body?.cancel().catch(() => {});
+      throw new NonRetryableTransferError(`CONTENT_TOO_LARGE: ${path}`);
     }
     const reader = response.body?.getReader();
-    if (!reader) throw new Error(`CONTENT_BODY_MISSING: ${path}`);
-    const chunks: Uint8Array[] = [];
+    if (!reader)
+      throw new NonRetryableTransferError(`CONTENT_BODY_MISSING: ${path}`);
+    const encoding = response.headers.get("content-encoding");
+    const exactLength =
+      declared !== null &&
+      (!encoding || encoding.trim().toLowerCase() === "identity")
+        ? Number(declared)
+        : null;
+    let target: Uint8Array | null =
+      exactLength !== null ? new Uint8Array(exactLength) : null;
+    let chunks: Uint8Array[] | null = target === null ? [] : null;
     let total = 0;
     try {
       for (;;) {
         signal.throwIfAborted();
         const next = await reader.read();
         if (next.done) break;
-        total += next.value.byteLength;
-        if (total > maximum) throw new Error(`CONTENT_TOO_LARGE: ${path}`);
-        chunks.push(next.value);
+        const chunk = next.value;
+        const nextTotal = total + chunk.byteLength;
+        if (nextTotal > maximum)
+          throw new NonRetryableTransferError(`CONTENT_TOO_LARGE: ${path}`);
+        if (target !== null && nextTotal <= exactLength!) {
+          target.set(chunk, total);
+        } else {
+          if (chunks === null) {
+            chunks = total > 0 ? [target!.subarray(0, total)] : [];
+            target = null;
+          }
+          chunks.push(chunk);
+        }
+        total = nextTotal;
       }
     } catch (error) {
       await reader.cancel().catch(() => {});
@@ -57,9 +160,12 @@ export class GameContentReader {
     } finally {
       reader.releaseLock();
     }
+    if (exactLength !== null && total < exactLength)
+      throw new Error(`CONTENT_TRUNCATED: ${path}`);
+    if (target !== null && total === exactLength) return target;
     const bytes = new Uint8Array(total);
     let offset = 0;
-    for (const chunk of chunks) {
+    for (const chunk of chunks ?? []) {
       bytes.set(chunk, offset);
       offset += chunk.byteLength;
     }
@@ -112,6 +218,6 @@ export class GameContentReader {
     packageId: PackageId,
     mapping: MediaMapping,
   ): string {
-    return `${kind}/${packageId}/${bytesToHex(new TextEncoder().encode(mapping.id))}`;
+    return `${kind}/${packageId}/${bytesToHex(textEncoder.encode(mapping.id))}`;
   }
 }

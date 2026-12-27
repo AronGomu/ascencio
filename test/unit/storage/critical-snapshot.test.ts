@@ -3,7 +3,10 @@ import {
   canonicalJson,
   compileSnapshot,
 } from "../../../scripts/lib/json-content/compile-snapshot.ts";
-import { parseCriticalSnapshot } from "../../../src/storage/snapshot/parse-critical-snapshot.ts";
+import {
+  parseCriticalSnapshot,
+  parseVerifiedCriticalSnapshot,
+} from "../../../src/storage/snapshot/parse-critical-snapshot.ts";
 
 const empty = {
   schemaVersion: 1,
@@ -131,4 +134,53 @@ it("preserves authored AI requirements and rejects unsafe identities", () => {
       ],
     }),
   ).toThrow("/requiredAi");
+});
+
+describe("authenticated verified-base snapshot fast-path", () => {
+  it("validates envelope, manifest, config, and collection bounds while skipping per-entity authoring checks", () => {
+    expect(parseVerifiedCriticalSnapshot(empty)).toBe(empty);
+    expect(() =>
+      parseVerifiedCriticalSnapshot({ ...empty, schemaVersion: 2 }),
+    ).toThrow("SNAPSHOT_SCHEMA");
+    expect(() =>
+      parseVerifiedCriticalSnapshot({ ...empty, compilerVersion: 2 }),
+    ).toThrow("SNAPSHOT_SCHEMA");
+    expect(() =>
+      parseVerifiedCriticalSnapshot({ ...empty, extra: true }),
+    ).toThrow("SNAPSHOT_SCHEMA");
+    expect(() =>
+      parseVerifiedCriticalSnapshot({
+        ...empty,
+        manifest: { ...empty.manifest, packageId: "bad id" },
+      }),
+    ).toThrow("/manifest");
+    expect(() =>
+      parseVerifiedCriticalSnapshot({
+        ...empty,
+        config: { title: "" },
+      }),
+    ).toThrow("/config");
+    expect(() =>
+      parseVerifiedCriticalSnapshot({ ...empty, cards: null }),
+    ).toThrow("SNAPSHOT_SCHEMA");
+    expect(() =>
+      parseVerifiedCriticalSnapshot({
+        ...empty,
+        decks: new Array(10_001),
+      }),
+    ).toThrow("SNAPSHOT_SIZE");
+
+    // Full parseCriticalSnapshot still enforces per-entity authoring semantics,
+    // while parseVerifiedCriticalSnapshot trusts SHA-256-authenticated entity bodies.
+    const withUncheckedEntity = {
+      ...empty,
+      decks: [{ ...empty.decks[0], main: [-1] }],
+    };
+    expect(() => parseCriticalSnapshot(withUncheckedEntity)).toThrow(
+      "/decks/0/main",
+    );
+    expect(parseVerifiedCriticalSnapshot(withUncheckedEntity)).toBe(
+      withUncheckedEntity,
+    );
+  });
 });

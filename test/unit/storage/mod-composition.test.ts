@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { cardCode } from "../../../src/cards/index.ts";
 import {
   composeMods,
   modEngineCode,
@@ -267,4 +268,197 @@ it("admits readable additive cards and resolves their script/deck references wit
   expect(() => composeMods([library, base], [missingScript], [])).toThrow(
     "MOD_COMPOSITION_FAILED",
   );
+});
+
+describe("copy-on-write and dirty-entity validation", () => {
+  function deepFreeze<T>(value: T): T {
+    if (value && typeof value === "object") {
+      Object.freeze(value);
+      for (const child of Object.values(value as Record<string, unknown>)) {
+        deepFreeze(child);
+      }
+    }
+    return value;
+  }
+
+  it("never mutates deeply frozen base snapshots and shares untouched packs/arrays", () => {
+    const library: CriticalSnapshot = deepFreeze({
+      ...base,
+      manifest: {
+        ...base.manifest,
+        packageId: "card-library",
+        packageType: "card-library",
+        dependencies: [
+          { packageId: "duel-core", requirement: "exact", version: "1.1.0" },
+        ],
+      },
+      config: {
+        defaultLocale: "en",
+        locales: ["en"],
+        revisions: { babelCdb: "fixture", cardScripts: "fixture" },
+        requiredScripts: { cards: [], globals: [] },
+      },
+      cards: [
+        {
+          definition: {
+            code: cardCode(100),
+            alias: 0,
+            setcodes: [],
+            type: 17,
+            level: 4,
+            attribute: 1,
+            race: "1",
+            attack: 1800,
+            defense: 1200,
+            lscale: 0,
+            rscale: 0,
+            linkMarker: 0,
+            scope: 3,
+          },
+          texts: [
+            { locale: "en", name: "Knight", description: "Base", strings: [] },
+          ],
+        },
+      ],
+      scripts: [{ name: "utility.lua", source: "return 1\n" }],
+      sets: [],
+      decks: [],
+      opponents: [],
+      media: [
+        {
+          id: "cards/full/100.jpg",
+          path: "cards/100/artwork.jpg",
+          mime: "image/jpeg",
+        },
+      ],
+    });
+    const frozenFreeplay = deepFreeze(structuredClone(base));
+    const cardMod: LoadedMod = {
+      manifest: {
+        schemaVersion: 1,
+        id: "buff",
+        version: "1.0.0",
+        contentApi: 1,
+        base: [{ packageId: "card-library", version: "1.1.0" }],
+        dependencies: [],
+        entities: [
+          {
+            kind: "cards",
+            packageId: "card-library",
+            operation: "override",
+            id: "official:100",
+            path: "card.json",
+            resolves: [],
+          },
+        ],
+        media: [
+          {
+            packageId: "card-library",
+            id: "cards/full/100.jpg",
+            path: "media/100.jpg",
+            mime: "image/jpeg",
+            operation: "override",
+            resolves: [],
+          },
+        ],
+      },
+      files: [
+        {
+          path: "card.json",
+          value: { fields: { definition: { attack: 2000 } } },
+        },
+      ],
+      sha256: "d".repeat(64),
+    };
+    const result = composeMods([library, frozenFreeplay], [cardMod], []);
+    // Untouched pack and untouched arrays inside modified pack retain exact base references.
+    expect(result.packs[1]).toBe(frozenFreeplay);
+    expect(result.packs[0]!.scripts).toBe(library.scripts);
+    expect(result.packs[0]!.sets).toBe(library.sets);
+    // Modified entities reflect the override without mutating frozen base.
+    expect(result.packs[0]!.cards[0]!.definition.attack).toBe(2000);
+    expect(library.cards[0]!.definition.attack).toBe(1800);
+    expect(result.packs[0]!.media[0]!.path).toBe("media/100.jpg");
+    expect(library.media[0]!.path).toBe("cards/100/artwork.jpg");
+    expect(result.mediaOwners).toEqual([
+      { modId: "buff", packageId: "card-library", id: "cards/full/100.jpg" },
+    ]);
+  });
+
+  it("reports exact source-located diagnostics for invalid dirty entities and missing references", () => {
+    const frozenBase = deepFreeze(structuredClone(base));
+    const badOpponent: LoadedMod = {
+      manifest: {
+        schemaVersion: 1,
+        id: "bad-opp",
+        version: "1.0.0",
+        contentApi: 1,
+        base: [{ packageId: "freeplay", version: "1.1.0" }],
+        dependencies: [],
+        entities: [
+          {
+            kind: "opponents",
+            packageId: "freeplay",
+            operation: "override",
+            id: "opponent",
+            path: "opponent.json",
+            resolves: [],
+          },
+        ],
+        media: [],
+      },
+      files: [
+        {
+          path: "opponent.json",
+          value: { fields: { deckId: "nonexistent-deck" } },
+        },
+      ],
+      sha256: "e".repeat(64),
+    };
+    try {
+      composeMods([frozenBase], [badOpponent], []);
+      throw new Error("expected failure");
+    } catch (error) {
+      expect(error).toBeInstanceOf(ModCompositionFailure);
+      const d = (error as ModCompositionFailure).diagnostics[0]!;
+      expect(d.code).toBe("REFERENCE_MISSING");
+      expect(d.source?.modId).toBe("bad-opp");
+      expect(d.source?.file).toBe("opponent.json");
+      expect(d.source?.pointer).toBe("/fields/deckId");
+    }
+
+    const badDeckRef: LoadedMod = {
+      manifest: {
+        schemaVersion: 1,
+        id: "bad-deck",
+        version: "1.0.0",
+        contentApi: 1,
+        base: [{ packageId: "freeplay", version: "1.1.0" }],
+        dependencies: [],
+        entities: [
+          {
+            kind: "decks",
+            packageId: "freeplay",
+            operation: "override",
+            id: "starter",
+            path: "deck.json",
+            resolves: [],
+          },
+        ],
+        media: [],
+      },
+      files: [{ path: "deck.json", value: { fields: { main: [999999] } } }],
+      sha256: "f".repeat(64),
+    };
+    try {
+      composeMods([frozenBase], [badDeckRef], []);
+      throw new Error("expected failure");
+    } catch (error) {
+      expect(error).toBeInstanceOf(ModCompositionFailure);
+      const d = (error as ModCompositionFailure).diagnostics[0]!;
+      expect(d.code).toBe("MOD_REFERENCE_MISSING");
+      expect(d.source?.modId).toBe("bad-deck");
+      expect(d.source?.file).toBe("deck.json");
+    }
+  });
 });

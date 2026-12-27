@@ -1,8 +1,17 @@
 <script lang="ts">
+  import {
+    computeGridWindow,
+    measureGridColumns,
+    measureRowGap,
+  } from "../components/virtual-window.ts";
   import { latestReleasedSets } from "./data/latest-sets.ts";
   import type { ShopSetEntry } from "./data/shop-set-data.ts";
   import SetTile from "./SetTile.svelte";
   import ShopSetDialog from "./ShopSetDialog.svelte";
+
+  const SMALL_THRESHOLD = 60;
+  const UNMEASURED_CAP = 24;
+  const OVERSCAN_ROWS = 2;
 
   export let sets: readonly ShopSetEntry[] | null = null;
   export let error: string | null = null;
@@ -15,10 +24,121 @@
     entry.imageUrl ?? null;
 
   let dialogSetId: string | null = null;
+  let scroller: HTMLElement | null = null;
+  let gridEl: HTMLDivElement | null = null;
+  let scrollTop = 0;
+  let viewportHeight = 0;
+  let gridOffsetTop = 0;
+  let columns = 4;
+  let rowHeight = 420;
+  let rowGap = 12;
 
   $: latestRow = latestReleasedSets(sets ?? []);
+  $: totalSets = sets?.length ?? 0;
+  $: relativeScrollTop = Math.max(0, scrollTop - gridOffsetTop);
+  $: windowRange = computeGridWindow({
+    totalItems: totalSets,
+    columns,
+    rowHeight,
+    rowGap,
+    scrollTop: relativeScrollTop,
+    viewportHeight,
+    overscanRows: OVERSCAN_ROWS,
+    smallThreshold: SMALL_THRESHOLD,
+    unmeasuredCap: UNMEASURED_CAP,
+  });
+  $: visibleSets =
+    sets === null
+      ? []
+      : windowRange.virtualized
+        ? sets.slice(windowRange.startIndex, windowRange.endIndex)
+        : sets;
 
   /* Art is optional, already resolved by the Story media port. */
+
+  function measureLayout(): void {
+    if (scroller === null) return;
+    const nextHeight = scroller.clientHeight;
+    if (nextHeight > 0 && nextHeight !== viewportHeight) {
+      viewportHeight = nextHeight;
+    }
+    if (gridEl !== null) {
+      const nextOffset = Math.max(
+        0,
+        Math.round(
+          gridEl.getBoundingClientRect().top -
+            scroller.getBoundingClientRect().top +
+            scroller.scrollTop,
+        ),
+      );
+      if (nextOffset !== gridOffsetTop) gridOffsetTop = nextOffset;
+
+      const fallbackCols =
+        scroller.clientWidth >= 1280 ? 4 : scroller.clientWidth <= 640 ? 1 : 2;
+      const nextColumns = measureGridColumns(gridEl, fallbackCols);
+      if (nextColumns !== columns) columns = nextColumns;
+
+      const nextGap = measureRowGap(gridEl, rowGap);
+      if (nextGap !== rowGap) rowGap = nextGap;
+
+      const sample = gridEl.firstElementChild as HTMLElement | null;
+      if (sample !== null) {
+        const measured = Math.round(sample.getBoundingClientRect().height);
+        if (measured > 60 && measured !== rowHeight) rowHeight = measured;
+      } else if (gridEl.clientWidth > 0) {
+        const tileWidth =
+          (gridEl.clientWidth - Math.max(0, nextColumns - 1) * nextGap) /
+          nextColumns;
+        const estimated = Math.round((tileWidth * 16) / 9);
+        if (estimated > 60 && estimated !== rowHeight) rowHeight = estimated;
+      }
+    }
+  }
+
+  function observeScroller(node: HTMLElement): { destroy: () => void } {
+    scroller = node;
+    let frame = 0;
+    measureLayout();
+    if (typeof requestAnimationFrame === "function") {
+      frame = requestAnimationFrame(() => {
+        frame = 0;
+        measureLayout();
+      });
+    }
+    const resizeObserver =
+      typeof ResizeObserver === "function"
+        ? new ResizeObserver(measureLayout)
+        : null;
+    resizeObserver?.observe(node);
+    return {
+      destroy: () => {
+        if (frame !== 0 && typeof cancelAnimationFrame === "function") {
+          cancelAnimationFrame(frame);
+        }
+        resizeObserver?.disconnect();
+        if (scroller === node) scroller = null;
+      },
+    };
+  }
+
+  function observeGrid(node: HTMLDivElement): { destroy: () => void } {
+    gridEl = node;
+    measureLayout();
+    return {
+      destroy: () => {
+        if (gridEl === node) gridEl = null;
+      },
+    };
+  }
+
+  function handleScroll(): void {
+    if (scroller === null) return;
+    if (viewportHeight === 0 && scroller.clientHeight > 0) {
+      viewportHeight = scroller.clientHeight;
+    }
+    const next = scroller.scrollTop;
+    if (next !== scrollTop) scrollTop = next;
+  }
 
   function openDialog(entry: ShopSetEntry): void {
     if (!entry.released) return;
@@ -35,6 +155,8 @@
   class="shop-browse"
   aria-label="Set browser"
   data-cy="story-shop-browse"
+  use:observeScroller
+  onscroll={handleScroll}
 >
   <header class="browse-header" data-cy="story-shop-browse-header">
     <button
@@ -86,8 +208,18 @@
       <h2 class="row-heading" data-cy="story-shop-set-grid-heading">
         All Sets
       </h2>
-      <div class="set-grid" data-cy="story-shop-set-grid">
-        {#each sets as set (set.id)}
+      <div
+        class="set-grid"
+        data-cy="story-shop-set-grid"
+        use:observeGrid
+        style:padding-top={windowRange.paddingTop > 0
+          ? `${windowRange.paddingTop}px`
+          : undefined}
+        style:padding-bottom={windowRange.paddingBottom > 0
+          ? `${windowRange.paddingBottom}px`
+          : undefined}
+      >
+        {#each visibleSets as set (set.id)}
           <SetTile
             {set}
             imageUrl={imageUrlFor(set)}

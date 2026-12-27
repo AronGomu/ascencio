@@ -157,7 +157,10 @@ ascencio/
 │   ├── cards/                        # Immutable card definitions, classification and image ports
 │   ├── story/                        # Visual Novel domain; index.ts is public
 │   │   ├── README.md                 # Story runtime developer orientation
+│   │   ├── components/               # Shared story UI tiles, overlays, and virtual window math
+│   │   ├── collection/               # Collection browser and rarity grouping
 │   │   ├── content/                  # Runtime story definitions derived from narrative canon
+│   │   ├── overlays/                 # Dialogue history, pause, save/load, and settings overlays
 │   │   ├── playback/                 # Story playback
 │   │   ├── screens/                  # Story screens
 │   │   ├── shop/                     # Story shop and commerce UI

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { readFile, realpath, stat } from "node:fs/promises";
+import { readFile, realpath } from "node:fs/promises";
 import path from "node:path";
 import {
   isSafeManifestPath,
@@ -101,51 +101,82 @@ export function deriveRuntimeSnapshotId(
   );
 }
 
+const VERIFY_CONCURRENCY = 16;
+
 export async function verifyRuntimeSnapshotFiles(
   manifest: RuntimeSnapshotManifest,
   assetRoot: string,
   stringsRoot: string = path.join(assetRoot, "strings"),
 ): Promise<void> {
-  const failures: string[] = [];
-  const canonicalRoots = new Map<string, string>();
-  for (const file of manifest.assets.files) {
+  const files = manifest.assets.files;
+  if (files.length === 0) return;
+
+  const entries = files.map((file) => {
     const isStrings = file.path.startsWith("strings/");
     const selectedRoot = isStrings ? stringsRoot : assetRoot;
     const selectedPath = isStrings
       ? file.path.slice("strings/".length)
       : file.path;
-    const absolutePath = safeArtifactPath(selectedRoot, selectedPath);
-    try {
-      let canonicalRoot = canonicalRoots.get(selectedRoot);
-      if (canonicalRoot === undefined) {
-        canonicalRoot = await realpath(selectedRoot);
-        canonicalRoots.set(selectedRoot, canonicalRoot);
-      }
-      const canonicalPath = await realpath(absolutePath);
-      const relative = path.relative(canonicalRoot, canonicalPath);
-      if (
-        relative === ".." ||
-        relative.startsWith(`..${path.sep}`) ||
-        path.isAbsolute(relative)
-      )
-        throw new Error(`Artifact path escapes snapshot root: ${file.path}`);
-      const metadata = await stat(canonicalPath);
-      if (metadata.size !== file.bytes) {
-        failures.push(
-          `${file.path}: expected ${file.bytes} bytes, found ${metadata.size}`,
-        );
-        continue;
-      }
-      const digest = sha256(await readFile(canonicalPath));
-      if (digest !== file.sha256)
-        failures.push(`${file.path}: SHA-256 mismatch`);
-    } catch (error) {
-      failures.push(`${file.path}: ${(error as Error).message}`);
+    return {
+      file,
+      selectedRoot,
+      absolutePath: safeArtifactPath(selectedRoot, selectedPath),
+    };
+  });
+
+  const canonicalRootPromises = new Map<string, Promise<string>>();
+  const resolveCanonicalRoot = (root: string): Promise<string> => {
+    let pending = canonicalRootPromises.get(root);
+    if (pending === undefined) {
+      pending = realpath(root);
+      // Prevent unhandled rejection before per-file catch observes it.
+      pending.catch(() => undefined);
+      canonicalRootPromises.set(root, pending);
     }
-  }
-  if (failures.length > 0) {
+    return pending;
+  };
+
+  const failures = new Array<string | null>(entries.length).fill(null);
+  let nextIndex = 0;
+  const workerCount = Math.min(VERIFY_CONCURRENCY, entries.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIndex < entries.length) {
+        const index = nextIndex;
+        nextIndex += 1;
+        const { file, selectedRoot, absolutePath } = entries[index]!;
+        try {
+          const canonicalRoot = await resolveCanonicalRoot(selectedRoot);
+          const canonicalPath = await realpath(absolutePath);
+          const relative = path.relative(canonicalRoot, canonicalPath);
+          if (
+            relative === ".." ||
+            relative.startsWith(`..${path.sep}`) ||
+            path.isAbsolute(relative)
+          )
+            throw new Error(
+              `Artifact path escapes snapshot root: ${file.path}`,
+            );
+          const bytes = await readFile(canonicalPath);
+          if (bytes.byteLength !== file.bytes) {
+            failures[index] =
+              `${file.path}: expected ${file.bytes} bytes, found ${bytes.byteLength}`;
+            continue;
+          }
+          const digest = sha256(bytes);
+          if (digest !== file.sha256)
+            failures[index] = `${file.path}: SHA-256 mismatch`;
+        } catch (error) {
+          failures[index] = `${file.path}: ${(error as Error).message}`;
+        }
+      }
+    }),
+  );
+
+  const collected = failures.filter((entry): entry is string => entry !== null);
+  if (collected.length > 0) {
     throw new Error(
-      `Runtime snapshot validation failed:\n${failures.join("\n")}`,
+      `Runtime snapshot validation failed:\n${collected.join("\n")}`,
     );
   }
 }

@@ -523,7 +523,9 @@ export function createDuelStore(
     );
     replacementOperation = (async () => {
       try {
-        await client.replace();
+        if (client.needsInitialize !== true) {
+          await client.replace();
+        }
         pendingReplacementStart = pendingPair;
         const next = freezeState({
           ...createInitialDuelViewState(client.context),
@@ -565,6 +567,38 @@ export function createDuelStore(
       replacementOperation = null;
     });
     return replacementOperation;
+  };
+  const reuseOrReplace = (pendingPair: DeckPair | null): Promise<boolean> => {
+    if (replacementOperation !== null) return replacementOperation;
+    if (client.canReuse === true) {
+      if (pendingPair !== null) {
+        if (
+          startCurrentDuel(
+            pendingPair.player,
+            pendingPair.opponent,
+            pendingPair.bot,
+          )
+        ) {
+          return Promise.resolve(true);
+        }
+      } else if (typeof client.resetSession === "function") {
+        const context = client.resetSession();
+        if (context !== null) {
+          pendingReplacementStart = null;
+          set(
+            freezeState({
+              ...createInitialDuelViewState(context),
+              status: "idle",
+              coreVersion: current.coreVersion,
+              runtimeSnapshotId: current.runtimeSnapshotId,
+              activeImageManifestSha256: current.activeImageManifestSha256,
+            }),
+          );
+          return Promise.resolve(true);
+        }
+      }
+    }
+    return replaceAndInitialize(pendingPair);
   };
 
   return {
@@ -634,12 +668,12 @@ export function createDuelStore(
     },
     requestDiagnostics: () => client.requestDiagnostics(),
     restore: () => client.restore(),
-    retry: () => replaceAndInitialize(lastStartedDecks),
+    retry: () => reuseOrReplace(lastStartedDecks),
     restart: () =>
       lastStartedDecks === null
         ? Promise.resolve(false)
-        : replaceAndInitialize(lastStartedDecks),
-    reset: () => replaceAndInitialize(null),
+        : reuseOrReplace(lastStartedDecks),
+    reset: () => reuseOrReplace(null),
     clearError: () => {
       if (current.error?.recoverable !== true) return;
       set(freezeState({ ...current, error: null }));

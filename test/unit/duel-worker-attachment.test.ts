@@ -1,4 +1,6 @@
 import { TEST_CONTENT_REF } from "../fixtures/installed-gameplay.ts";
+import { packBattleRuntimeForTransfer } from "../../src/battle/ports/battle-runtime-pack.ts";
+import { parseBattleRuntimeInput } from "../../src/battle/ports/battle-runtime-source.ts";
 import { inspect } from "node:util";
 import { describe, expect, it, vi } from "vitest";
 import { DuelOperationError } from "../../src/battle/duel/contracts/duel-error.ts";
@@ -397,6 +399,43 @@ describe("duel Worker attachment", () => {
 
     detach();
     secondRuntime.dispose();
+  });
+
+  it("forwards a valid packed initialize wire envelope and rejects tampered packed envelopes", async () => {
+    const posted: DuelWorkerEvent[] = [];
+    const scope = createScope(posted);
+    const receivedInputs: unknown[] = [];
+    const runtime = new DuelWorkerRuntime(async (_progress, _signal, input) => {
+      receivedInputs.push(input);
+      throw new Error("stop after receiving");
+    });
+    const detach = attachDuelWorker(scope, runtime, memoryLogger([]));
+    try {
+      const validated = parseBattleRuntimeInput({
+        ...TEST_CONTENT_REF,
+        wasmBinary: TEST_CONTENT_REF.wasmBinary.slice(0),
+      });
+      const packed = packBattleRuntimeForTransfer(validated)!;
+
+      // Rejects a tampered packed envelope with extra keys before reaching runtime.
+      scope.onmessage?.({
+        data: { ...packed.command, extra: true },
+      } as MessageEvent<unknown>);
+      expect(posted.at(-1)).toMatchObject({
+        type: "error",
+        error: { code: "invalid_command" },
+      });
+      expect(receivedInputs).toHaveLength(0);
+
+      // Accepts a valid packed envelope and forwards it directly to runtime.
+      scope.onmessage?.({
+        data: packed.command,
+      } as MessageEvent<unknown>);
+      await vi.waitFor(() => expect(receivedInputs).toHaveLength(1));
+      expect(receivedInputs[0]).toBe(packed.command.runtime);
+    } finally {
+      detach();
+    }
   });
 });
 

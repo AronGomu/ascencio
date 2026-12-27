@@ -1,6 +1,14 @@
 import { receiveBotHostResult } from "./bot-runtime/host-rpc.ts";
-import { parseDuelCommand } from "../duel/contracts/duel-command.ts";
+import {
+  DuelCommandValidationError,
+  parseDuelCommand,
+  type DuelCommand,
+} from "../duel/contracts/duel-command.ts";
 import type { DuelWorkerEvent } from "../duel/contracts/duel-worker-event.ts";
+import {
+  isPackedBattleRuntimeEnvelope,
+  parsePackedInitializeWireCommand,
+} from "../ports/battle-runtime-unpack.ts";
 import { toDuelError, type DuelWorkerRuntime } from "./DuelWorkerRuntime.ts";
 import { routineLogError } from "./duel-errors.ts";
 import {
@@ -33,12 +41,32 @@ export function attachDuelWorker(
   let replacementReported = false;
   const handler = (event: MessageEvent<unknown>): void => {
     if (receiveBotHostResult(event.data)) return;
-    let command;
+    let command: DuelCommand;
     try {
-      command = parseDuelCommand(event.data);
+      const packed = parsePackedInitializeWireCommand(event.data);
+      if (packed !== null) {
+        command = packed as unknown as DuelCommand;
+      } else if (
+        typeof event.data === "object" &&
+        event.data !== null &&
+        !Array.isArray(event.data) &&
+        (event.data as { type?: unknown; runtime?: unknown }).type ===
+          "initialize" &&
+        isPackedBattleRuntimeEnvelope(
+          (event.data as { runtime?: unknown }).runtime,
+        )
+      ) {
+        throw new DuelCommandValidationError("BATTLE_RUNTIME_INVALID");
+      } else {
+        command = parseDuelCommand(event.data);
+      }
     } catch (error) {
-      logger.warn({ event: "duel.worker.command.rejected", err: error });
-      post({ type: "error", error: toDuelError(error) });
+      const normalized =
+        error instanceof Error && error.message === "BATTLE_RUNTIME_INVALID"
+          ? new DuelCommandValidationError("BATTLE_RUNTIME_INVALID")
+          : error;
+      logger.warn({ event: "duel.worker.command.rejected", err: normalized });
+      post({ type: "error", error: toDuelError(normalized) });
       return;
     }
     logger.debug({

@@ -1192,6 +1192,95 @@ describe("Worker contracts", () => {
     expect(parsed).toEqual({ type: "ready", coreVersion: [11, 0] });
   });
 
+  it("enforces full privacy and schema checks with clone: false", () => {
+    const validState = {
+      type: "state" as const,
+      state: {
+        snapshotId: "a".repeat(64),
+        revision: 1,
+        turn: 1,
+        turnPlayer: 0 as const,
+        phase: "main1" as const,
+        layout: { extraMonsterZones: false },
+        players: [contractPlayer(0, 40), contractPlayer(1, 40)],
+        chain: [],
+      },
+    };
+    expect(parseDuelWorkerEvent(validState, { clone: false })).toBe(validState);
+
+    // Concealed opponent prompt card identity must still be rejected.
+    expect(() =>
+      parseDuelWorkerEvent(
+        {
+          type: "prompt",
+          prompt: {
+            id: "concealed-no-clone",
+            kind: "selectCard",
+            player: 0,
+            title: "Select",
+            choices: [
+              {
+                id: "c1",
+                label: "Hidden",
+                action: "select",
+                card: {
+                  instanceId: "opp-1",
+                  code: 12345,
+                  controller: 1,
+                  location: "hand",
+                  sequence: 0,
+                },
+              },
+            ],
+            minimum: 1,
+            maximum: 1,
+            cancelable: false,
+            ordered: false,
+          },
+        },
+        { clone: false },
+      ),
+    ).toThrow(/privacy/);
+
+    // Opponent hand leakage and extra keys must still be rejected.
+    expect(() =>
+      parseDuelWorkerEvent(
+        {
+          type: "state",
+          state: {
+            ...validState.state,
+            players: [
+              contractPlayer(0, 40),
+              {
+                ...contractPlayer(1, 40),
+                hand: [
+                  {
+                    instanceId: "opp-hand-leak",
+                    owner: 1,
+                    controller: 1,
+                    location: "hand",
+                    sequence: 0,
+                    position: "faceDownDefense",
+                    faceUp: false,
+                    counters: [],
+                    overlayMaterials: [],
+                  },
+                ],
+              },
+            ],
+          },
+        },
+        { clone: false },
+      ),
+    ).toThrow(/hand privacy/);
+    expect(() =>
+      parseDuelWorkerEvent(
+        { type: "loading", stage: "manifest", privateSeed: 123 },
+        { clone: false },
+      ),
+    ).toThrow(/privateSeed/);
+  });
+
   it("rejects sparse arrays, contradictory errors, and undeclared fields", () => {
     const sparseVersion = new Array<number>(2);
     sparseVersion[0] = 11;

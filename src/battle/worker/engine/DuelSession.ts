@@ -83,6 +83,7 @@ export class DuelSession {
   readonly seed: DuelSeed;
   readonly #adapter: OcgCoreAdapter;
   readonly #handle: EngineDuelHandle;
+  readonly #releaseCallbacks: () => void;
   readonly #maximumProcessIterations: number;
   readonly #initialExtraDeckOrders: readonly [
     readonly CardCode[],
@@ -95,6 +96,7 @@ export class DuelSession {
   private constructor(
     adapter: OcgCoreAdapter,
     handle: EngineDuelHandle,
+    releaseCallbacks: () => void,
     seed: DuelSeed,
     maximumProcessIterations: number,
     initialExtraDeckOrders: readonly [readonly CardCode[], readonly CardCode[]],
@@ -103,6 +105,7 @@ export class DuelSession {
     this.#initialMainDeckOrders = initialMainDeckOrders;
     this.#adapter = adapter;
     this.#handle = handle;
+    this.#releaseCallbacks = releaseCallbacks;
     this.seed = seed;
     this.#maximumProcessIterations = maximumProcessIterations;
     this.#initialExtraDeckOrders = Object.freeze([
@@ -129,6 +132,17 @@ export class DuelSession {
         : validateProgrammedSeed(options.configuration.seed);
     const missingInputs: string[] = [];
     const capturedOrders: CardCode[][] = [[], []];
+    const loadedGlobalScripts = new Set<string>();
+    const callbackState: DuelCallbackState = {
+      cards: options.dependencies.cards,
+      scripts: options.dependencies.scripts,
+      missingInputs,
+      captureStartingOrders: options.captureStartingOrders === true,
+      capturedOrders,
+      onEngineDiagnostic: options.onEngineDiagnostic,
+      loadedScripts: loadedGlobalScripts,
+    };
+    const callbacks = createDuelCallbackBindings(callbackState);
     const handle = options.adapter.createDuel({
       flags:
         masterRuleFlag(options.configuration.rules) |
@@ -141,53 +155,23 @@ export class DuelSession {
       seed: [...seed],
       team1: { startingLP: 8000, startingDrawCount: 5, drawCountPerTurn: 1 },
       team2: { startingLP: 8000, startingDrawCount: 5, drawCountPerTurn: 1 },
-      cardReader: (code) => {
-        const card = options.dependencies.cards.get(code);
-        if (card === undefined) missingInputs.push(`card:${code}`);
-        return card ?? null;
-      },
-      scriptReader: (requestedName) => {
-        try {
-          const name = normalizeRequestedScriptName(requestedName);
-          const script = options.dependencies.scripts.get(name);
-          if (script !== undefined) return script;
-          const cardScript = /^c(\d+)\.lua$/.exec(name);
-          const code =
-            cardScript?.[1] === undefined ? undefined : Number(cardScript[1]);
-          if (
-            code === 0 ||
-            (code !== undefined && options.dependencies.cards.has(code)) ||
-            name === "proc_unofficial.lua"
-          ) {
-            return null;
-          }
-          missingInputs.push(`script:${name}`);
-          return null;
-        } catch (error) {
-          missingInputs.push(`script:${requestedName}`);
-          options.onEngineDiagnostic?.({
-            type: 0,
-            message: error instanceof Error ? error.message : String(error),
-            error,
-          });
-          return null;
-        }
-      },
-      errorHandler: (type, message) => {
-        const capture = /^ARO2_ORDER:([01]):([0-9,]*)$/.exec(message);
-        if (options.captureStartingOrders && capture) {
-          capturedOrders[Number(capture[1])] = capture[2]!
-            .split(",")
-            .filter(Boolean)
-            .map((code) => Number(code) as CardCode);
-        } else options.onEngineDiagnostic?.({ type, message });
-      },
+      cardReader: callbacks.cardReader,
+      scriptReader: callbacks.scriptReader,
+      errorHandler: callbacks.errorHandler,
     });
-    if (handle === null)
+    if (handle === null) {
+      callbacks.release();
       throw new Error("ocgcore refused to create a duel handle");
+    }
 
     try {
-      loadGlobalScripts(options.adapter, handle, options.dependencies.scripts);
+      loadGlobalScripts(
+        options.adapter,
+        handle,
+        options.dependencies.scripts,
+        loadedGlobalScripts,
+      );
+      callbackState.loadedScripts = null;
       loadStartupScripts(
         options.adapter,
         handle,
@@ -252,6 +236,7 @@ export class DuelSession {
       return new DuelSession(
         options.adapter,
         handle,
+        callbacks.release,
         seed,
         maximumProcessIterations,
         extras,
@@ -266,6 +251,8 @@ export class DuelSession {
           "Duel creation failed and core-handle cleanup also failed",
           { cause: error },
         );
+      } finally {
+        callbacks.release();
       }
       throw error;
     }
@@ -338,6 +325,8 @@ export class DuelSession {
     } catch (error) {
       this.#cleanupFailed = true;
       throw error;
+    } finally {
+      this.#releaseCallbacks();
     }
   }
 
@@ -389,22 +378,128 @@ function loadStartupScripts(
   }
 }
 
+interface DuelCallbackState {
+  readonly cards: ActiveDuelDependencies["cards"];
+  readonly scripts: ActiveDuelDependencies["scripts"];
+  readonly missingInputs: string[];
+  readonly captureStartingOrders: boolean;
+  readonly capturedOrders: CardCode[][];
+  readonly onEngineDiagnostic?: DuelSessionOptions["onEngineDiagnostic"];
+  loadedScripts: Set<string> | null;
+}
+
+/**
+ * Isolates callbacks registered with vendored `ocgcore-wasm` behind a single
+ * nullable indirection slot. The frozen vendor binding retains each duel's
+ * callback record in an internal `Map` past `destroyDuel`, so clearing
+ * `active` in `release()` lets the entire per-duel closure graph (diagnostics,
+ * traces, deck state) be collected without touching the vendor bundle.
+ */
+function createDuelCallbackBindings(active: DuelCallbackState | null) {
+  return {
+    cardReader: (code: number) => {
+      const state = active;
+      if (state === null) return null;
+      const card = state.cards.get(code);
+      if (card === undefined) state.missingInputs.push(`card:${code}`);
+      return card ?? null;
+    },
+    scriptReader: (requestedName: string) => {
+      const state = active;
+      if (state === null) return null;
+      try {
+        const name = normalizeRequestedScriptName(requestedName);
+        const script = state.scripts.get(name);
+        if (script !== undefined) {
+          state.loadedScripts?.add(name);
+          return script;
+        }
+        const cardScript = CARD_SCRIPT_CAPTURE_PATTERN.exec(name);
+        const code =
+          cardScript?.[1] === undefined ? undefined : Number(cardScript[1]);
+        if (
+          code === 0 ||
+          (code !== undefined && state.cards.has(code)) ||
+          name === "proc_unofficial.lua"
+        ) {
+          return null;
+        }
+        state.missingInputs.push(`script:${name}`);
+        return null;
+      } catch (error) {
+        state.missingInputs.push(`script:${requestedName}`);
+        state.onEngineDiagnostic?.({
+          type: 0,
+          message: error instanceof Error ? error.message : String(error),
+          error,
+        });
+        return null;
+      }
+    },
+    errorHandler: (type: number, message: string) => {
+      const state = active;
+      if (state === null) return;
+      const capture = /^ARO2_ORDER:([01]):([0-9,]*)$/.exec(message);
+      if (state.captureStartingOrders && capture) {
+        state.capturedOrders[Number(capture[1])] = capture[2]!
+          .split(",")
+          .filter(Boolean)
+          .map((code) => Number(code) as CardCode);
+      } else state.onEngineDiagnostic?.({ type, message });
+    },
+    release: (): void => {
+      active = null;
+    },
+  };
+}
+
+const REQUIRED_FIRST_GLOBAL_SCRIPTS = ["constant.lua", "utility.lua"] as const;
+const CARD_SCRIPT_PATTERN = /^c\d+\.lua$/;
+const CARD_SCRIPT_CAPTURE_PATTERN = /^c(\d+)\.lua$/;
+const GLOBAL_SCRIPT_NAMES_CACHE = new WeakMap<
+  ReadonlyMap<string, string>,
+  { readonly size: number; readonly names: readonly string[] }
+>();
+
+function remainingGlobalScriptNames(
+  scripts: ReadonlyMap<string, string>,
+): readonly string[] {
+  const cached = GLOBAL_SCRIPT_NAMES_CACHE.get(scripts);
+  if (cached !== undefined && cached.size === scripts.size) return cached.names;
+  const remaining: string[] = [];
+  for (const name of scripts.keys()) {
+    if (
+      name !== "constant.lua" &&
+      name !== "utility.lua" &&
+      !CARD_SCRIPT_PATTERN.test(name)
+    ) {
+      remaining.push(name);
+    }
+  }
+  remaining.sort();
+  const names = Object.freeze(remaining);
+  GLOBAL_SCRIPT_NAMES_CACHE.set(scripts, { size: scripts.size, names });
+  return names;
+}
+
 function loadGlobalScripts(
   adapter: OcgCoreAdapter,
   handle: EngineDuelHandle,
   scripts: ReadonlyMap<string, string>,
+  loadedViaReader: ReadonlySet<string>,
 ): void {
-  const requiredFirst = ["constant.lua", "utility.lua"];
-  const cardScriptPattern = /^c\d+\.lua$/;
-  const remaining = [...scripts.keys()]
-    .filter(
-      (name) => !requiredFirst.includes(name) && !cardScriptPattern.test(name),
-    )
-    .sort();
-  for (const name of [...requiredFirst, ...remaining]) {
+  for (const name of REQUIRED_FIRST_GLOBAL_SCRIPTS) {
     const script = scripts.get(name);
     if (script === undefined)
       throw new Error(`Required global script is missing: ${name}`);
+    if (!adapter.loadScript(handle, name, script))
+      throw new Error(`Core rejected global script: ${name}`);
+  }
+  for (const name of remainingGlobalScriptNames(scripts)) {
+    const script = scripts.get(name);
+    if (script === undefined)
+      throw new Error(`Required global script is missing: ${name}`);
+    if (loadedViaReader.has(name)) continue;
     if (!adapter.loadScript(handle, name, script))
       throw new Error(`Core rejected global script: ${name}`);
   }
@@ -417,11 +512,11 @@ function addDeck(
   order: readonly CardCode[],
   location: EngineNewCard["location"],
 ): void {
-  for (const code of [...order].reverse()) {
+  for (let index = order.length - 1; index >= 0; index -= 1) {
     adapter.addCard(handle, {
       team: player,
       duelist: 0,
-      code,
+      code: order[index]!,
       controller: player,
       location,
       sequence: 0,

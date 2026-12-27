@@ -115,10 +115,14 @@ export function buildRestorePlan(trace: DuelTrace): RestorePlan | null {
 export class BoundedDuelTrace {
   readonly #presetId: string;
   readonly #snapshotId: SnapshotId;
-  readonly #seed: DuelSeed;
+  readonly #serializedSeed: readonly [string, string, string, string];
   readonly #maximumEntries: number;
   readonly #maximumTextUnits: number;
-  readonly #entries: DuelTraceEntry[] = [];
+  readonly #capacityLimit: number;
+  #ring: (DuelTraceEntry | undefined)[] = [];
+  #entryUnits: number[] = [];
+  #head = 0;
+  #size = 0;
   #nextSequence = 1;
   #textUnits = 0;
 
@@ -131,13 +135,16 @@ export class BoundedDuelTrace {
   ) {
     this.#presetId = presetId;
     this.#snapshotId = snapshotId;
-    this.#seed = seed;
+    this.#serializedSeed = Object.freeze(
+      seed.map(String) as [string, string, string, string],
+    );
     this.#maximumEntries = maximumEntries;
     this.#maximumTextUnits = maximumTextUnits;
+    this.#capacityLimit = Math.max(1, maximumEntries);
   }
 
   record(entry: Omit<DuelTraceEntry, "sequence">): void {
-    const value = Object.freeze({
+    const value: DuelTraceEntry = {
       sequence: this.#nextSequence++,
       ...entry,
       ...(entry.detail === undefined
@@ -145,29 +152,68 @@ export class BoundedDuelTrace {
         : { detail: entry.detail.slice(0, 4_096) }),
       ...(entry.choiceIds === undefined
         ? {}
-        : { choiceIds: Object.freeze([...entry.choiceIds]) }),
-    });
+        : { choiceIds: [...entry.choiceIds] }),
+    };
     const units = traceEntryTextUnits(value);
     while (
-      this.#entries.length > 0 &&
-      (this.#entries.length >= this.#maximumEntries ||
+      this.#size > 0 &&
+      (this.#size >= this.#maximumEntries ||
         this.#textUnits + units > this.#maximumTextUnits)
     ) {
-      const removed = this.#entries.shift();
-      if (removed !== undefined)
-        this.#textUnits -= traceEntryTextUnits(removed);
+      this.#evictOldest();
     }
-    this.#entries.push(value);
+    this.#pushEntry(value, units);
+  }
+
+  #evictOldest(): void {
+    const cap = this.#ring.length;
+    this.#ring[this.#head] = undefined;
+    this.#textUnits -= this.#entryUnits[this.#head]!;
+    this.#head = this.#head + 1 === cap ? 0 : this.#head + 1;
+    this.#size -= 1;
+  }
+
+  #pushEntry(value: DuelTraceEntry, units: number): void {
+    let cap = this.#ring.length;
+    if (this.#size === cap) {
+      const nextCap = Math.min(this.#capacityLimit, Math.max(64, cap * 2));
+      const nextRing = new Array<DuelTraceEntry | undefined>(nextCap);
+      const nextUnits = new Array<number>(nextCap);
+      for (let i = 0; i < this.#size; i += 1) {
+        const src = (this.#head + i) % cap;
+        nextRing[i] = this.#ring[src];
+        nextUnits[i] = this.#entryUnits[src]!;
+      }
+      this.#ring = nextRing;
+      this.#entryUnits = nextUnits;
+      this.#head = 0;
+      cap = nextCap;
+    }
+    const tail = (this.#head + this.#size) % cap;
+    this.#ring[tail] = value;
+    this.#entryUnits[tail] = units;
+    this.#size += 1;
     this.#textUnits += units;
   }
 
   snapshot(): DuelTrace {
+    const cap = this.#ring.length;
+    const entries = new Array<DuelTraceEntry>(this.#size);
+    for (let i = 0; i < this.#size; i += 1) {
+      const entry = this.#ring[(this.#head + i) % cap]!;
+      if (!Object.isFrozen(entry)) {
+        if (entry.choiceIds !== undefined && !Object.isFrozen(entry.choiceIds))
+          Object.freeze(entry.choiceIds);
+        Object.freeze(entry);
+      }
+      entries[i] = entry;
+    }
     return Object.freeze({
       schemaVersion: 2,
       presetId: this.#presetId,
       snapshotId: this.#snapshotId,
-      seed: this.#seed.map(String) as [string, string, string, string],
-      entries: Object.freeze([...this.#entries]),
+      seed: this.#serializedSeed,
+      entries: Object.freeze(entries),
     });
   }
 }

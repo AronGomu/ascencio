@@ -184,8 +184,10 @@ export class HeadlessDuelController {
       automaticResponses <= this.#maximumAutomaticResponses;
       automaticResponses += 1
     ) {
-      const checkpoint = this.#projector.checkpoint();
-      const opponentCheckpoint = this.#opponentObservation.checkpoint();
+      // Every exception thrown out of this loop propagates to #fail(), which
+      // immediately closes and disposes the session so neither private
+      // projector can be read again; skip per-boundary structuredClone
+      // checkpoints and only preserve #result for post-failure #assertActive().
       const previousResult = this.#result;
       try {
         const boundary = this.#session.processUntilBoundary();
@@ -347,8 +349,6 @@ export class HeadlessDuelController {
           );
         }
       } catch (error) {
-        this.#projector.restore(checkpoint);
-        this.#opponentObservation.restore(opponentCheckpoint);
         this.#result = previousResult;
         throw error;
       }

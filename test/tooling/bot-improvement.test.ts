@@ -159,3 +159,76 @@ test("external strategy factories receive realm-local card metadata including bi
   );
   assert.equal(result.status, 0, result.stderr);
 });
+
+test("lazy VM cards bridge supports read-only lookup, order-preserving lazy iteration, realm isolation, and unseeded builtin:random", () => {
+  const source = `
+    import assert from 'node:assert/strict';
+    import { instantiate } from './scripts/bot-evaluation/host-inputs.ts';
+    const cards = new Map([
+      [10, { code: 10, attack: 1000, race: 2n, setcodes: [1, 2] }],
+      [20, { code: 20, attack: 2000, race: 4n, setcodes: [] }],
+      [30, { code: 30, attack: 3000, race: 8n, setcodes: [9] }],
+    ]);
+    const botSource = \`
+      let calls = 0;
+      export function createBotModule(d) {
+        if (!Object.isFrozen(d) || !Object.isFrozen(d.cards)) throw Error("Expected frozen boundary");
+        if (d.cards.size !== 3) throw Error("Wrong size");
+        if (!d.cards.has(20) || d.cards.has(999)) throw Error("Wrong has");
+        const c30 = d.cards.get(30);
+        if (!c30 || c30.race !== 8n || !Object.isFrozen(c30) || !Object.isFrozen(c30.setcodes)) throw Error("Wrong lazy get");
+        if (Object.getPrototypeOf(c30) !== Object.prototype) throw Error("Not VM-realm card");
+        if (d.cards.get(30) !== c30) throw Error("Expected cached VM card");
+        if (d.cards.get(999) !== undefined) throw Error("Expected undefined for missing card");
+        let threw = false;
+        try { d.cards.set(1, {}); } catch (e) { threw = e instanceof TypeError; }
+        if (!threw) throw Error("Expected read-only set TypeError");
+        const keyOrder = [...d.cards.keys()];
+        const entryKeys = [...d.cards.entries()].map(([k]) => k);
+        const iterKeys = [...d.cards].map(([k]) => k);
+        const forEachKeys = [];
+        d.cards.forEach((v, k) => { if (v.code !== k) throw Error("Mismatch"); forEachKeys.push(k); });
+        if (keyOrder.join() !== "10,20,30" || entryKeys.join() !== "10,20,30" || iterKeys.join() !== "10,20,30" || forEachKeys.join() !== "10,20,30") {
+          throw Error("Iteration order mismatch: " + entryKeys.join());
+        }
+        return {
+          contractVersion: 1,
+          create() {
+            return {
+              decide() { return ++calls; },
+              sideboard() { return { exchanges: [], reason: { code: "ok", explanation: "ok" } }; },
+            };
+          },
+        };
+      }
+    \`;
+    const artifact = { module: 'external', config: {}, dependencies: [], source: botSource };
+    const bot1 = await instantiate(artifact, { cards });
+    const bot2 = await instantiate(artifact, { cards });
+    assert.equal(bot1.decide({}), 1);
+    assert.equal(bot1.decide({}), 2);
+    assert.equal(bot2.decide({}), 1);
+
+    // Unseeded builtin:random must not fall through to external VM card map serialization
+    let cardIterated = false;
+    const guardCards = new Map([[10, { race: 1n }]]);
+    guardCards[Symbol.iterator] = () => { cardIterated = true; throw new Error("Should not iterate cards for builtin:random"); };
+    const randomArtifact = {
+      module: 'builtin:random',
+      config: {},
+      dependencies: [],
+      source: 'export function createRandomBotModule(r) { return { contractVersion: 1, create() { return { decide() { return typeof r(); }, sideboard() { return { exchanges: [], reason: { code: "ok", explanation: "ok" } }; } }; } }; }',
+    };
+    const r1 = await instantiate(randomArtifact, { cards: guardCards }, undefined);
+    const r2 = await instantiate(randomArtifact, { cards: guardCards }, undefined);
+    assert.equal(r1.decide({}), 'number');
+    assert.equal(r2.decide({}), 'number');
+    assert.equal(cardIterated, false);
+  `;
+  const result = spawnSync(
+    process.execPath,
+    ["--experimental-vm-modules", "--input-type=module", "-e", source],
+    { encoding: "utf8" },
+  );
+  assert.equal(result.status, 0, result.stderr);
+});

@@ -88,6 +88,182 @@ const basicFactories = new WeakMap<
   Artifact,
   { create: (config: BotConfiguration) => BotInstance }
 >();
+const randomFactories = new WeakMap<
+  Artifact,
+  (random?: () => number) => {
+    create: (config: BotConfiguration) => BotInstance;
+  }
+>();
+
+const bigintReplacer = (_key: string, value: unknown) =>
+  typeof value === "bigint" ? { $bigint: String(value) } : value;
+
+const cardJsonCache = new WeakMap<object, string>();
+const cardsKeysJsonCache = new WeakMap<
+  ReadonlyMap<unknown, unknown>,
+  { size: number; json: string }
+>();
+
+function serializeCardValue(value: unknown): string {
+  if (typeof value === "object" && value !== null) {
+    const cached = cardJsonCache.get(value);
+    if (cached !== undefined) return cached;
+    const serialized = JSON.stringify(value, bigintReplacer);
+    cardJsonCache.set(value, serialized);
+    return serialized;
+  }
+  return JSON.stringify(value, bigintReplacer);
+}
+
+function serializeCardKeys(cards: ReadonlyMap<unknown, unknown>): string {
+  const cached = cardsKeysJsonCache.get(cards);
+  if (cached !== undefined && cached.size === cards.size) return cached.json;
+  const json = JSON.stringify([...cards.keys()]);
+  cardsKeysJsonCache.set(cards, { size: cards.size, json });
+  return json;
+}
+
+const lazyCardsFactoryScript = new vm.Script(`"use strict";
+(function createLazyCardsDependency(cardCount, hasCard, getCardJson, getAllKeysJson) {
+  function reviveBigInt(_key, value) {
+    return value && typeof value === "object" && "$bigint" in value
+      ? BigInt(value.$bigint)
+      : value;
+  }
+  function deepFreeze(value) {
+    if (value === null || typeof value !== "object" || Object.isFrozen(value)) {
+      return value;
+    }
+    if (Array.isArray(value)) {
+      for (let i = 0; i < value.length; i += 1) deepFreeze(value[i]);
+    } else {
+      for (const key of Object.keys(value)) deepFreeze(value[key]);
+    }
+    return Object.freeze(value);
+  }
+  let hydrated = false;
+  const misses = new Set();
+  class LazyCardMap extends Map {
+    #load(key) {
+      if (super.has(key)) return super.get(key);
+      if (misses.has(key)) return undefined;
+      if (typeof key !== "number" && typeof key !== "string") return undefined;
+      const raw = getCardJson(key);
+      if (raw === undefined) {
+        misses.add(key);
+        return undefined;
+      }
+      const parsed = deepFreeze(JSON.parse(raw, reviveBigInt));
+      super.set(key, parsed);
+      return parsed;
+    }
+    #hydrate() {
+      if (hydrated) return;
+      hydrated = true;
+      const keys = JSON.parse(getAllKeysJson());
+      const preloaded = super.size > 0 ? new Map(super.entries()) : null;
+      if (preloaded !== null) super.clear();
+      for (let i = 0; i < keys.length; i += 1) {
+        const key = keys[i];
+        if (preloaded !== null && preloaded.has(key)) {
+          super.set(key, preloaded.get(key));
+        } else {
+          this.#load(key);
+        }
+      }
+    }
+    get size() {
+      return cardCount;
+    }
+    has(key) {
+      if (super.has(key)) return true;
+      if (misses.has(key)) return false;
+      if (typeof key !== "number" && typeof key !== "string") return false;
+      const present = hasCard(key);
+      if (!present) misses.add(key);
+      return present;
+    }
+    get(key) {
+      return this.#load(key);
+    }
+    keys() {
+      if (hydrated) return super.keys();
+      return JSON.parse(getAllKeysJson()).values();
+    }
+    values() {
+      this.#hydrate();
+      return super.values();
+    }
+    entries() {
+      this.#hydrate();
+      return super.entries();
+    }
+    forEach(callbackFn, thisArg) {
+      this.#hydrate();
+      return super.forEach(callbackFn, thisArg);
+    }
+    [Symbol.iterator]() {
+      this.#hydrate();
+      return super[Symbol.iterator]();
+    }
+    set() {
+      throw new TypeError("Card metadata map is read-only");
+    }
+    delete() {
+      throw new TypeError("Card metadata map is read-only");
+    }
+    clear() {
+      throw new TypeError("Card metadata map is read-only");
+    }
+  }
+  const cards = Object.freeze(new LazyCardMap());
+  return Object.freeze({ cards });
+})`);
+
+function createLazyVmCardsDependency(
+  context: vm.Context,
+  dependencies: ActiveDuelDependencies,
+): Pick<ActiveDuelDependencies, "cards"> {
+  const cards = dependencies.cards as ReadonlyMap<number | string, unknown>;
+  const createDeps = lazyCardsFactoryScript.runInContext(context) as (
+    cardCount: number,
+    hasCard: (key: number | string) => boolean,
+    getCardJson: (key: number | string) => string | undefined,
+    getAllKeysJson: () => string,
+  ) => Pick<ActiveDuelDependencies, "cards">;
+  return createDeps(
+    cards.size,
+    (key) => {
+      try {
+        return cards.has(key);
+      } catch {
+        return false;
+      }
+    },
+    (key) => {
+      try {
+        const value = cards.get(key);
+        return value === undefined ? undefined : serializeCardValue(value);
+      } catch {
+        return undefined;
+      }
+    },
+    () => {
+      try {
+        return serializeCardKeys(cards);
+      } catch {
+        return "[]";
+      }
+    },
+  );
+}
+
+function createSeededRandom(seed?: number): () => number {
+  if (seed === undefined) return Math.random;
+  const next = randomWords(String(seed));
+  return () => next() / 2 ** 32;
+}
+
 /** New collectible VM realm per instance prevents bundled module globals crossing games. */
 export async function instantiate(
   artifact: Artifact,
@@ -96,6 +272,9 @@ export async function instantiate(
 ): Promise<BotInstance> {
   const cached = basicFactories.get(artifact);
   if (cached) return cached.create(artifact.config);
+  const cachedRandom = randomFactories.get(artifact);
+  if (cachedRandom)
+    return cachedRandom(createSeededRandom(seed)).create(artifact.config);
   const context = vm.createContext(
     { structuredClone, performance },
     { codeGeneration: { strings: false, wasm: false } },
@@ -113,7 +292,7 @@ export async function instantiate(
     createGeneralistBotModule?: (d: ActiveDuelDependencies) => {
       create: (c: BotConfiguration) => BotInstance;
     };
-    createRandomBotModule?: (random: () => number) => {
+    createRandomBotModule?: (random?: () => number) => {
       create: (c: BotConfiguration) => BotInstance;
     };
     createBasicBotModule?: (d: ActiveDuelDependencies) => {
@@ -137,19 +316,13 @@ export async function instantiate(
     basicFactories.set(artifact, factory);
     return factory.create(artifact.config);
   }
-  if (artifact.module === "builtin:random" && seed !== undefined) {
-    const next = randomWords(String(seed));
-    return ns.createRandomBotModule!(() => next() / 2 ** 32).create(
-      artifact.config,
-    );
+  if (artifact.module === "builtin:random") {
+    const factory = ns.createRandomBotModule!;
+    randomFactories.set(artifact, factory);
+    return factory(createSeededRandom(seed)).create(artifact.config);
   }
   const factory =
-    ns.createBotModule?.(
-      vm.runInContext(
-        `({ cards: new Map(JSON.parse(${JSON.stringify(JSON.stringify([...dependencies.cards], (_key, value: unknown) => (typeof value === "bigint" ? { $bigint: String(value) } : value)))}, (_key, value) => value && typeof value === "object" && "$bigint" in value ? BigInt(value.$bigint) : value)) })`,
-        context,
-      ),
-    ) ??
+    ns.createBotModule?.(createLazyVmCardsDependency(context, dependencies)) ??
     ns.default ??
     ns;
   if (factory.contractVersion !== 1 || typeof factory.create !== "function")

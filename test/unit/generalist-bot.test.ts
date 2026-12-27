@@ -267,3 +267,28 @@ it("rejects count strategies that bypass offered bounds or remove fallback count
     );
   }
 });
+
+it("handles high-volume selectCounter allocations legally for deterministic and random bots", () => {
+  const choices = Array.from({ length: 20 }, (_, i) => ({
+    id: choiceId(`cnt-${i}`),
+    action: "select" as const,
+    label: `C${i}`,
+    allocationMaximum: 10,
+  }));
+  const prompt: PlayerPrompt = {
+    ...base,
+    kind: "selectCounter",
+    minimum: 100,
+    maximum: 100,
+    choices,
+  };
+  const generalist = createGeneralistBotModule({ cards: new Map() }).create({});
+  const detDecision = generalist.decide({ prompt, observation });
+  expect(detDecision.choiceIds).toHaveLength(100);
+  validateBotDecision(prompt, detDecision);
+
+  const randomBot = createRandomBotModule(rng()).create({});
+  const randDecision = randomBot.decide({ prompt, observation });
+  expect(randDecision.choiceIds).toHaveLength(100);
+  validateBotDecision(prompt, randDecision);
+});

@@ -44,7 +44,10 @@ import {
   type DuelTraceEntry,
   type RecordedDuelResponse,
 } from "./diagnostics/duel-trace.ts";
-import { resolveDuelDecks } from "./decks/resolve-duel-decks.ts";
+import {
+  resolveDuelDecks,
+  type ResolvedDuelDecks,
+} from "./decks/resolve-duel-decks.ts";
 import { DuelSession } from "./engine/DuelSession.ts";
 import { createProductionSeed, type DuelSeed } from "./engine/duel-seed.ts";
 import type { OcgCoreAdapter } from "./engine/OcgCoreAdapter.ts";
@@ -144,6 +147,7 @@ interface OpenDuelOptions {
   readonly duelId: string;
   readonly player: DuelDeckSelection;
   readonly opponent: DuelDeckSelection;
+  readonly resolvedDecks?: ResolvedDuelDecks;
   readonly seed: DuelSeed;
   readonly snapshotId: SnapshotId;
   readonly promptIdNamespace: string;
@@ -160,6 +164,7 @@ export class DuelWorkerRuntime {
   readonly #initializeResources: DuelRuntimeInitializer;
   readonly #configuredBot: DuelWorkerRuntimeOptions["bot"];
   #resources: DuelRuntimeResources | null = null;
+  #catalogCardCodes: ReadonlySet<number> | null = null;
   #loadedBot: LoadedBot | null = null;
   #runtimeIdentity: string | null = null;
   #initializationFailure: { readonly error: unknown } | null = null;
@@ -300,14 +305,17 @@ export class DuelWorkerRuntime {
       throw new Error(
         "Sideboarding requires initialized resources and no active game",
       );
+    const catalogCodes =
+      this.#catalogCardCodes ??
+      (this.#catalogCardCodes = new Set(resources.dependencies.cards.keys()));
+    const allowedCodes = resources.allowedCardCodes ?? catalogCodes;
     return runBotSideboarding(original, bots, histories, (deck) => {
       validateDeck(
         deck,
-        new Set(resources.dependencies.cards.keys()),
+        catalogCodes,
         { minimumMain: 40, maximumMain: 60, maximumExtra: 15, allowSide: true },
         resources.dependencies.cards,
-        resources.allowedCardCodes ??
-          new Set(resources.dependencies.cards.keys()),
+        allowedCodes,
       );
       for (const [section, codes] of Object.entries(deck)) {
         for (const code of codes) {
@@ -344,6 +352,7 @@ export class DuelWorkerRuntime {
     const controller = this.#controller;
     this.#controller = null;
     this.#resources = null;
+    this.#catalogCardCodes = null;
     this.#initializationFailure = null;
     if (controller === null) return;
     if (this.#activeCommandDepth > 0) {
@@ -539,6 +548,7 @@ export class DuelWorkerRuntime {
         duelId,
         player,
         opponent,
+        resolvedDecks: decks,
         ...(prospective
           ? { asyncOpponentPolicy: loadedBotPolicy(prospective) }
           : {}),
@@ -593,11 +603,17 @@ export class DuelWorkerRuntime {
     const resources = this.#requireResources();
     /* Resolution and card support are settled before any core session exists,
        so a refused deck leaves the runtime exactly as it found it. */
-    const decks = resolveDuelDecks(options.player, options.opponent, resources);
+    const decks =
+      options.resolvedDecks ??
+      resolveDuelDecks(options.player, options.opponent, resources);
     /* Only a preset pair has an id the Worker can derive and check. A duel
        built from an explicit list carries whatever id its caller chose, and
        there is nothing on this side to compare it against. */
-    if (decks.presetId !== null && options.duelId !== decks.presetId) {
+    if (
+      options.resolvedDecks === undefined &&
+      decks.presetId !== null &&
+      options.duelId !== decks.presetId
+    ) {
       throw duelOperationError(
         "invalid_command",
         `Unknown preset duel: ${options.duelId}`,

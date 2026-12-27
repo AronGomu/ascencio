@@ -181,4 +181,49 @@ describe("runtime snapshot manifest", () => {
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  it("verifies >16 files in parallel and reports multiple failures in manifest order", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "ygo-runtime-parallel-"));
+    try {
+      const files: { path: string; bytes: number; sha256: string }[] = [];
+      for (let index = 0; index < 24; index += 1) {
+        const name = `shard-${String(index).padStart(2, "0")}.json`;
+        const content = `payload-${index}`;
+        const bytes = new TextEncoder().encode(content);
+        await writeFile(path.join(root, name), bytes);
+        files.push({
+          path: name,
+          bytes: bytes.byteLength,
+          sha256: createHash("sha256").update(bytes).digest("hex"),
+        });
+      }
+      const manifest = validManifest();
+      await expect(
+        verifyRuntimeSnapshotFiles(
+          { ...manifest, assets: { ...manifest.assets, files } },
+          root,
+        ),
+      ).resolves.toBeUndefined();
+
+      const broken = files.map((file, index) => {
+        if (index === 2) return { ...file, bytes: file.bytes + 1 };
+        if (index === 19)
+          return {
+            ...file,
+            sha256: createHash("sha256").update("wrong").digest("hex"),
+          };
+        return file;
+      });
+      await expect(
+        verifyRuntimeSnapshotFiles(
+          { ...manifest, assets: { ...manifest.assets, files: broken } },
+          root,
+        ),
+      ).rejects.toThrow(
+        /shard-02\.json: expected \d+ bytes[\s\S]*shard-19\.json: SHA-256 mismatch/,
+      );
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });

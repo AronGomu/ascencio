@@ -19,6 +19,30 @@ import type {
 } from "../../storage/index.ts";
 
 const PAGE_SIZE = 500;
+
+interface SharedBaseRuntimeLoad {
+  readonly content: ContentQueries;
+  readonly key: string;
+  readonly wasmBytes: Uint8Array;
+  readonly base: Pick<
+    BattleRuntimeInput,
+    | "coreVersion"
+    | "cards"
+    | "texts"
+    | "scripts"
+    | "requiredScripts"
+    | "strings"
+    | "revisions"
+  >;
+}
+
+/**
+ * Shares the immutable, verified base runtime payload (WASM bytes, 14.7k cards,
+ * 14.7k texts, 13.5k scripts, strings, revisions) across Freeplay and every
+ * chapter that share the same resident `Cards` catalog instance during startup.
+ */
+const SHARED_BASE_BY_CARDS = new WeakMap<Cards, SharedBaseRuntimeLoad>();
+
 export interface SqliteBattleRulesetInput {
   readonly id: string;
   readonly revisionPackageId: PackageId;
@@ -50,9 +74,71 @@ export function createSqliteBattleRuntimeSource(
     identities,
     options.ruleset.revisionPackageId,
   );
+  const coreIdentity = requiredPackage(identities, "duel-core");
+  const libraryIdentity = requiredPackage(identities, "card-library");
+  const baseCacheKey = JSON.stringify([
+    coreIdentity.version,
+    coreIdentity.sha256,
+    libraryIdentity.version,
+    libraryIdentity.sha256,
+    options.core.wasmPath,
+    options.core.vendorManifestPath,
+    options.library.revisions.babelCdb,
+    options.library.revisions.cardScripts,
+  ]);
   return Object.freeze({
     async load(signal: AbortSignal): Promise<BattleRuntimeInput> {
       throwIfAborted(signal);
+      const cached = SHARED_BASE_BY_CARDS.get(options.cards);
+      if (
+        cached !== undefined &&
+        cached.content === options.content &&
+        cached.key === baseCacheKey
+      ) {
+        try {
+          const wasmBinary = cached.wasmBytes.slice().buffer;
+          Object.freeze(wasmBinary);
+          const definitions = options.cards.all();
+          return parseBattleRuntimeInput({
+            schemaVersion: 1,
+            snapshotId,
+            coreVersion: cached.base.coreVersion,
+            wasmBinary,
+            cards: cached.base.cards,
+            texts: cached.base.texts,
+            scripts: cached.base.scripts,
+            requiredScripts: cached.base.requiredScripts,
+            strings: cached.base.strings,
+            allowedCardCodes: definitions
+              .filter(
+                (card) =>
+                  !hasOcgType(card.type, OCG_TYPE.TOKEN) &&
+                  (card.scope & 8) === 0 &&
+                  (options.ruleset.allowedCardCodes === undefined ||
+                    options.ruleset.allowedCardCodes.has(card.code)),
+              )
+              .map(({ code }) => code),
+            ruleset: {
+              id: options.ruleset.id,
+              revision: `${rulesetIdentity.version}:${rulesetIdentity.sha256}`,
+              quantityByCode: options.ruleset.limits.map(([code, quantity]) => [
+                code,
+                quantity,
+              ]),
+            },
+            revisions: cached.base.revisions,
+          });
+        } catch (error) {
+          throwIfAborted(signal);
+          if (
+            error instanceof Error &&
+            error.message === "BATTLE_RUNTIME_INVALID"
+          )
+            throw error;
+          throw new Error("APP_REQUIRED_INPUT_FAILED", { cause: error });
+        }
+      }
+
       const controller = new AbortController();
       const abort = () => controller.abort();
       signal.addEventListener("abort", abort, { once: true });
@@ -81,7 +167,7 @@ export function createSqliteBattleRuntimeSource(
         Object.freeze(wasmBinary);
 
         const definitions = options.cards.all();
-        return parseBattleRuntimeInput({
+        const parsed = parseBattleRuntimeInput({
           schemaVersion: 1,
           snapshotId,
           coreVersion: options.core.coreVersion,
@@ -128,6 +214,21 @@ export function createSqliteBattleRuntimeSource(
           },
           revisions: options.library.revisions,
         });
+        SHARED_BASE_BY_CARDS.set(options.cards, {
+          content: options.content,
+          key: baseCacheKey,
+          wasmBytes: new Uint8Array(wasmBinary.slice(0)),
+          base: {
+            coreVersion: parsed.coreVersion,
+            cards: parsed.cards,
+            texts: parsed.texts,
+            scripts: parsed.scripts,
+            requiredScripts: parsed.requiredScripts,
+            strings: parsed.strings,
+            revisions: parsed.revisions,
+          },
+        });
+        return parsed;
       } catch (error) {
         controller.abort();
         throwIfAborted(signal);

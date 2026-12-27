@@ -1,10 +1,12 @@
-import type { DeckBuilderCardView } from "../../decks/catalog/index.ts";
 import type { PinnedDeckRuleset } from "../../decks/validation/index.ts";
-import { OCG_TYPE, hasOcgType } from "../../cards/classification/index.ts";
 import { snapshotId } from "../duel/contracts/ids.ts";
 import {
+  createLazyDeckCatalog,
+  isPackedBattleRuntimeEnvelope,
+  unpackPackedBattleRuntimeResources,
+} from "../ports/battle-runtime-unpack.ts";
+import {
   parseBattleRuntimeInput,
-  validateBattleRuntime,
   type BattleRuntimeInput,
 } from "../ports/index.ts";
 import type { ActiveDuelDependencies } from "./assets/active-duel-dependencies.ts";
@@ -35,23 +37,34 @@ export function createBrowserDuelWorkerRuntime(
     async (progress, signal, value) => {
       signal.throwIfAborted();
       progress("runtime-input", 0.05);
-      const input = await runDuelRuntimeInitializationStage(
+      const validated = await runDuelRuntimeInitializationStage(
         "snapshot_validation_failed",
         "Unable to validate the runtime snapshot",
         async () => {
+          if (isPackedBattleRuntimeEnvelope(value)) {
+            const unpacked = unpackPackedBattleRuntimeResources(value);
+            await verifyFrozenWasmDigest(value.wasmBinary);
+            return {
+              kind: "packed" as const,
+              wasmBinary: value.wasmBinary,
+              unpacked,
+            };
+          }
+          // `parseBattleRuntimeInput` already runs `validateBattleRuntime` (or hits its O(1)
+          // verified cache when already validated at the Worker boundary).
           const parsed = parseBattleRuntimeInput(value);
-          validateBattleRuntime(parsed);
-          const digest = new Uint8Array(
-            await crypto.subtle.digest("SHA-256", parsed.wasmBinary),
-          );
-          const sha256 = Array.from(digest, (byte) =>
-            byte.toString(16).padStart(2, "0"),
-          ).join("");
-          if (sha256 !== FROZEN_WASM_SHA256)
-            throw new Error("BATTLE_RUNTIME_INVALID");
-          return parsed;
+          await verifyFrozenWasmDigest(parsed.wasmBinary);
+          return {
+            kind: "parsed" as const,
+            wasmBinary: parsed.wasmBinary,
+            parsed,
+          };
         },
       );
+      const expectedCoreVersion =
+        validated.kind === "packed"
+          ? validated.unpacked.coreVersion
+          : validated.parsed.coreVersion;
       signal.throwIfAborted();
       progress("engine", 0.4);
       const adapter = await runDuelRuntimeInitializationStage(
@@ -59,7 +72,7 @@ export function createBrowserDuelWorkerRuntime(
         "Unable to initialize the vendored engine",
         async () => {
           const adapter = await OcgCoreAdapter.initialize({
-            wasmBinary: input.wasmBinary,
+            wasmBinary: validated.wasmBinary,
             onDiagnostic: ({ stream, message }) =>
               logger[stream === "stderr" ? "warn" : "debug"]({
                 event: "duel.worker.engine.initialization.diagnostic",
@@ -70,8 +83,8 @@ export function createBrowserDuelWorkerRuntime(
           });
           const coreVersion = adapter.getVersion();
           if (
-            coreVersion[0] !== input.coreVersion[0] ||
-            coreVersion[1] !== input.coreVersion[1]
+            coreVersion[0] !== expectedCoreVersion[0] ||
+            coreVersion[1] !== expectedCoreVersion[1]
           )
             throw new Error(
               "Vendored engine version does not match the runtime snapshot",
@@ -82,6 +95,32 @@ export function createBrowserDuelWorkerRuntime(
       signal.throwIfAborted();
 
       progress("dependencies", 0.75);
+      if (validated.kind === "packed") {
+        const { unpacked } = validated;
+        progress("ready", 1);
+        return {
+          adapter,
+          dependencies: unpacked.dependencies,
+          createPreset: () => {
+            throw new Error(
+              "Semantic runtime input does not expose bundled presets",
+            );
+          },
+          allowedCardCodes: unpacked.allowedCardCodes,
+          deckCatalog: unpacked.deckCatalog,
+          deckRuleset: unpacked.deckRuleset,
+          allowPresetDecks: false,
+          snapshotId: snapshotId(unpacked.snapshotId),
+          revisions: {
+            babelCdb: unpacked.revisions.babelCdb,
+            cardScripts: unpacked.revisions.cardScripts,
+            distribution: "runtime-input-v1",
+            activeImageManifestSha256: unpacked.snapshotId,
+          },
+        };
+      }
+
+      const input = validated.parsed;
       const dependencies = await runDuelRuntimeInitializationStage(
         "dependency_resolution_failed",
         "Unable to resolve duel dependencies",
@@ -98,7 +137,10 @@ export function createBrowserDuelWorkerRuntime(
           );
         },
         allowedCardCodes: new Set(input.allowedCardCodes),
-        deckCatalog: runtimeDeckCatalog(input),
+        deckCatalog: createLazyDeckCatalog(
+          dependencies.cards,
+          dependencies.texts,
+        ),
         deckRuleset: runtimeRuleset(input),
         allowPresetDecks: false,
         snapshotId: snapshotId(input.snapshotId),
@@ -112,6 +154,16 @@ export function createBrowserDuelWorkerRuntime(
     },
     { runtimeId, logger },
   );
+}
+
+async function verifyFrozenWasmDigest(wasmBinary: ArrayBuffer): Promise<void> {
+  const digest = new Uint8Array(
+    await crypto.subtle.digest("SHA-256", wasmBinary),
+  );
+  const sha256 = Array.from(digest, (byte) =>
+    byte.toString(16).padStart(2, "0"),
+  ).join("");
+  if (sha256 !== FROZEN_WASM_SHA256) throw new Error("BATTLE_RUNTIME_INVALID");
 }
 
 function runtimeDependencies(
@@ -156,48 +208,6 @@ function runtimeDependencies(
       images: 0,
     }),
   });
-}
-
-function runtimeDeckCatalog(
-  input: BattleRuntimeInput,
-): ReadonlyMap<number, DeckBuilderCardView> {
-  const texts = new Map(input.texts.map((text) => [Number(text.code), text]));
-  return new Map(
-    input.cards.map((card) => {
-      const text = texts.get(Number(card.code))!;
-      const extra =
-        hasOcgType(card.type, OCG_TYPE.FUSION) ||
-        hasOcgType(card.type, OCG_TYPE.SYNCHRO) ||
-        hasOcgType(card.type, OCG_TYPE.XYZ) ||
-        hasOcgType(card.type, OCG_TYPE.LINK);
-      return [
-        Number(card.code),
-        {
-          code: Number(card.code),
-          name: text.name,
-          description: text.description,
-          family: hasOcgType(card.type, OCG_TYPE.SPELL)
-            ? "spell"
-            : hasOcgType(card.type, OCG_TYPE.TRAP)
-              ? "trap"
-              : "monster",
-          subtypes: [],
-          attribute: null,
-          race: null,
-          levelRankLink: null,
-          ratingLabel: null,
-          attack: null,
-          defense: null,
-          pendulumScales: null,
-          linkMarkers: [],
-          canonicalZone: extra ? "extra" : "main",
-          imageUrl: null,
-          scope: 3,
-          rawType: card.type,
-        },
-      ] as const;
-    }),
-  );
 }
 
 function runtimeRuleset(input: BattleRuntimeInput): PinnedDeckRuleset {

@@ -11,6 +11,28 @@ const MAX_CARD_STRINGS = 128;
 const MAX_SETCODES = 64;
 const FROZEN_CORE_VERSION = [11, 0] as const;
 
+interface ValidatedBaseRecord {
+  readonly coreVersion: BattleRuntimeInput["coreVersion"];
+  readonly cards: BattleRuntimeInput["cards"];
+  readonly texts: BattleRuntimeInput["texts"];
+  readonly scripts: BattleRuntimeInput["scripts"];
+  readonly requiredScripts: BattleRuntimeInput["requiredScripts"];
+  readonly strings: BattleRuntimeInput["strings"];
+  readonly revisions: BattleRuntimeInput["revisions"];
+  readonly cardCodeSet: ReadonlySet<number>;
+}
+
+// WeakMap caches keyed on deeply-frozen sub-objects minted by parseBattleRuntimeInput.
+// Any field replacement or spread mutation misses strict `===` and falls back to full validation.
+const VALIDATED_BASE_BY_CARDS = new WeakMap<
+  BattleRuntimeInput["cards"],
+  ValidatedBaseRecord
+>();
+const VALIDATED_FULL_BY_RULESET = new WeakMap<
+  BattleRuntimeInput["ruleset"],
+  BattleRuntimeInput
+>();
+
 export interface BattleRuntimeCard {
   readonly code: CardCode;
   readonly alias: number;
@@ -73,8 +95,47 @@ export interface BattleRuntimeSource {
   load(signal: AbortSignal): Promise<BattleRuntimeInput>;
 }
 
+export function isValidatedBattleRuntimeInput(
+  value: unknown,
+): value is BattleRuntimeInput {
+  if (typeof value !== "object" || value === null || Array.isArray(value))
+    return false;
+  const candidate = value as Record<string, unknown>;
+  if (candidate.schemaVersion !== 1) return false;
+  const ruleset = candidate.ruleset;
+  if (typeof ruleset !== "object" || ruleset === null) return false;
+  const known = VALIDATED_FULL_BY_RULESET.get(
+    ruleset as BattleRuntimeInput["ruleset"],
+  );
+  if (known === undefined) return false;
+  if (Object.keys(candidate).length !== 12) return false;
+  if (
+    candidate.snapshotId !== known.snapshotId ||
+    candidate.coreVersion !== known.coreVersion ||
+    candidate.cards !== known.cards ||
+    candidate.texts !== known.texts ||
+    candidate.scripts !== known.scripts ||
+    candidate.requiredScripts !== known.requiredScripts ||
+    candidate.strings !== known.strings ||
+    candidate.allowedCardCodes !== known.allowedCardCodes ||
+    candidate.ruleset !== known.ruleset ||
+    candidate.revisions !== known.revisions
+  ) {
+    return false;
+  }
+  const wasm = candidate.wasmBinary;
+  return (
+    wasm instanceof ArrayBuffer &&
+    wasm.byteLength >= 1 &&
+    wasm.byteLength <= MAX_WASM_BYTES
+  );
+}
+
 export function parseBattleRuntimeInput(value: unknown): BattleRuntimeInput {
   try {
+    if (isValidatedBattleRuntimeInput(value)) {
+      return Object.freeze({ ...value });
+    }
     const input = record(value, [
       "schemaVersion",
       "snapshotId",
@@ -92,16 +153,88 @@ export function parseBattleRuntimeInput(value: unknown): BattleRuntimeInput {
     if (input.schemaVersion !== 1) invalid();
     const snapshotId = boundedString(input.snapshotId, 64);
     if (!/^[a-f0-9]{64}$/.test(snapshotId)) invalid();
-    const coreVersion = denseArray(input.coreVersion, 2).map(
-      nonnegativeInteger,
-    );
-    if (coreVersion.length !== 2) invalid();
     if (!(input.wasmBinary instanceof ArrayBuffer)) invalid();
     if (
       input.wasmBinary.byteLength < 1 ||
       input.wasmBinary.byteLength > MAX_WASM_BYTES
     )
       invalid();
+
+    // Fast path when sharing an already-validated deeply-frozen base payload
+    // (e.g. Freeplay and chapters sharing the same card/text/script catalog).
+    const cachedBase =
+      typeof input.cards === "object" && input.cards !== null
+        ? VALIDATED_BASE_BY_CARDS.get(
+            input.cards as BattleRuntimeInput["cards"],
+          )
+        : undefined;
+    if (
+      cachedBase !== undefined &&
+      input.coreVersion === cachedBase.coreVersion &&
+      input.cards === cachedBase.cards &&
+      input.texts === cachedBase.texts &&
+      input.scripts === cachedBase.scripts &&
+      input.requiredScripts === cachedBase.requiredScripts &&
+      input.strings === cachedBase.strings &&
+      input.revisions === cachedBase.revisions
+    ) {
+      const allowedCardCodes = denseArray(
+        input.allowedCardCodes,
+        MAX_CARDS,
+      ).map(parsedCardCode);
+      unique(allowedCardCodes);
+      numericSorted(allowedCardCodes);
+      for (const code of allowedCardCodes) {
+        if (!cachedBase.cardCodeSet.has(Number(code))) invalid();
+      }
+      const rulesetRecord = record(input.ruleset, [
+        "id",
+        "revision",
+        "quantityByCode",
+      ]);
+      const quantityByCode = denseArray(
+        rulesetRecord.quantityByCode,
+        MAX_CARDS,
+      ).map((entry) => {
+        const pair = denseArray(entry, 2);
+        if (pair.length !== 2 || ![0, 1, 2, 3].includes(pair[1] as number))
+          invalid();
+        const code = parsedCardCode(pair[0]);
+        if (!cachedBase.cardCodeSet.has(Number(code))) invalid();
+        return Object.freeze([code, pair[1] as 0 | 1 | 2 | 3]) as readonly [
+          CardCode,
+          0 | 1 | 2 | 3,
+        ];
+      });
+      unique(quantityByCode.map(([code]) => code));
+      numericSorted(quantityByCode.map(([code]) => code));
+      const frozenRuleset = Object.freeze({
+        id: boundedString(rulesetRecord.id, 128),
+        revision: boundedString(rulesetRecord.revision, 128),
+        quantityByCode: Object.freeze(quantityByCode),
+      });
+      const parsed: BattleRuntimeInput = Object.freeze({
+        schemaVersion: 1,
+        snapshotId,
+        coreVersion: cachedBase.coreVersion,
+        wasmBinary: input.wasmBinary,
+        cards: cachedBase.cards,
+        texts: cachedBase.texts,
+        scripts: cachedBase.scripts,
+        requiredScripts: cachedBase.requiredScripts,
+        strings: cachedBase.strings,
+        allowedCardCodes: Object.freeze(allowedCardCodes),
+        ruleset: frozenRuleset,
+        revisions: cachedBase.revisions,
+      });
+      VALIDATED_FULL_BY_RULESET.set(frozenRuleset, parsed);
+      return parsed;
+    }
+
+    const coreVersion = denseArray(input.coreVersion, 2).map(
+      nonnegativeInteger,
+    );
+    if (coreVersion.length !== 2) invalid();
 
     const cards = denseArray(input.cards, MAX_CARDS).map((value) => {
       const card = record(value, [
@@ -286,7 +419,18 @@ export function parseBattleRuntimeInput(value: unknown): BattleRuntimeInput {
         cardScripts: boundedString(revisionsRecord.cardScripts, 128),
       }),
     });
-    validateBattleRuntime(parsed);
+    const cardCodeSet = validateBattleRuntimeInternal(parsed);
+    VALIDATED_BASE_BY_CARDS.set(parsed.cards, {
+      coreVersion: parsed.coreVersion,
+      cards: parsed.cards,
+      texts: parsed.texts,
+      scripts: parsed.scripts,
+      requiredScripts: parsed.requiredScripts,
+      strings: parsed.strings,
+      revisions: parsed.revisions,
+      cardCodeSet,
+    });
+    VALIDATED_FULL_BY_RULESET.set(parsed.ruleset, parsed);
     return parsed;
   } catch {
     throw new Error("BATTLE_RUNTIME_INVALID");
@@ -294,40 +438,48 @@ export function parseBattleRuntimeInput(value: unknown): BattleRuntimeInput {
 }
 
 export function validateBattleRuntime(input: BattleRuntimeInput): void {
+  if (isValidatedBattleRuntimeInput(input)) return;
   try {
-    if (
-      input.coreVersion[0] !== FROZEN_CORE_VERSION[0] ||
-      input.coreVersion[1] !== FROZEN_CORE_VERSION[1]
-    )
-      invalid();
-    const cards = new Set(input.cards.map(({ code }) => Number(code)));
-    const texts = new Set(input.texts.map(({ code }) => Number(code)));
-    for (const code of cards) if (!texts.has(code)) invalid();
-    for (const code of input.allowedCardCodes)
-      if (!cards.has(Number(code))) invalid();
-    for (const card of input.cards)
-      if (card.alias !== 0 && !cards.has(card.alias)) invalid();
-
-    const scripts = new Set(input.scripts.map(({ name }) => name));
-    for (const name of [
-      ...input.requiredScripts.cards,
-      ...input.requiredScripts.globals,
-    ])
-      if (!scripts.has(name)) invalid();
-    for (const name of input.requiredScripts.cards) {
-      const match = /^c([1-9]\d*)\.lua$/.exec(name);
-      if (match === null || !cards.has(Number(match[1]))) invalid();
-    }
-    if (
-      Object.keys(input.strings.system).length === 0 ||
-      Object.keys(input.strings.victory).length === 0
-    )
-      invalid();
-    for (const [code] of input.ruleset.quantityByCode)
-      if (!cards.has(Number(code))) invalid();
+    validateBattleRuntimeInternal(input);
   } catch {
     throw new Error("BATTLE_RUNTIME_INVALID");
   }
+}
+
+function validateBattleRuntimeInternal(
+  input: BattleRuntimeInput,
+): ReadonlySet<number> {
+  if (
+    input.coreVersion[0] !== FROZEN_CORE_VERSION[0] ||
+    input.coreVersion[1] !== FROZEN_CORE_VERSION[1]
+  )
+    invalid();
+  const cards = new Set(input.cards.map(({ code }) => Number(code)));
+  const texts = new Set(input.texts.map(({ code }) => Number(code)));
+  for (const code of cards) if (!texts.has(code)) invalid();
+  for (const code of input.allowedCardCodes)
+    if (!cards.has(Number(code))) invalid();
+  for (const card of input.cards)
+    if (card.alias !== 0 && !cards.has(card.alias)) invalid();
+
+  const scripts = new Set(input.scripts.map(({ name }) => name));
+  for (const name of [
+    ...input.requiredScripts.cards,
+    ...input.requiredScripts.globals,
+  ])
+    if (!scripts.has(name)) invalid();
+  for (const name of input.requiredScripts.cards) {
+    const match = /^c([1-9]\d*)\.lua$/.exec(name);
+    if (match === null || !cards.has(Number(match[1]))) invalid();
+  }
+  if (
+    Object.keys(input.strings.system).length === 0 ||
+    Object.keys(input.strings.victory).length === 0
+  )
+    invalid();
+  for (const [code] of input.ruleset.quantityByCode)
+    if (!cards.has(Number(code))) invalid();
+  return cards;
 }
 
 function record(

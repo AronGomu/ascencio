@@ -726,7 +726,8 @@ describe("DuelWorkerClient", () => {
     expect(client.initialize(source)).toBe(true);
     await vi.waitFor(() => expect(workers[0]!.commands).toHaveLength(1));
     expect(loaded[0]?.byteLength).toBe(0);
-    expect(workers[0]!.transfers[0]).toHaveLength(1);
+    // Transfers both the WASM ArrayBuffer and the packed runtime payload zero-copy.
+    expect(workers[0]!.transfers[0]).toHaveLength(2);
     workers[0]!.emit({
       type: "ready",
       coreVersion: [11, 0],
@@ -853,6 +854,165 @@ describe("DuelWorkerClient", () => {
       });
     },
   );
+
+  it("reuses the warm Worker across normal restart and reset without replacing it", async () => {
+    const { client, workers } = createHarness();
+    const store = createDuelStore(client, TEST_RUNTIME_SOURCE);
+    let latestState: {
+      context: { workerGeneration: number; sessionGeneration: number };
+      status: string;
+      duelLog: readonly unknown[];
+      presentationEvents: readonly unknown[];
+      result: unknown;
+    } | null = null;
+    const unsubscribe = store.subscribe((state) => {
+      latestState = state;
+    });
+
+    try {
+      expect(store.initialize()).toBe(true);
+      await vi.waitFor(() => expect(workers[0]!.commands).toHaveLength(1));
+      workers[0]!.emit({ type: "ready", coreVersion: [11, 0] });
+
+      expect(
+        store.start(
+          preset("chapter-one-starter"),
+          preset("chapter-one-practice"),
+        ),
+      ).toBe(true);
+      workers[0]!.emit({
+        type: "event",
+        eventSequence: 1,
+        event: { type: "duelStarted" },
+      });
+      workers[0]!.emit({
+        type: "result",
+        result: { type: "surrendered", winner: 1, loser: 0 },
+      });
+      expect(latestState).toMatchObject({
+        status: "completed",
+        context: { workerGeneration: 1, sessionGeneration: 1 },
+      });
+      expect(client.canReuse).toBe(true);
+
+      // Normal post-duel restart reuses Worker #1 with sessionGeneration 2.
+      await expect(store.restart()).resolves.toBe(true);
+      expect(workers).toHaveLength(1);
+      expect(workers[0]!.terminated).toBe(false);
+      expect(
+        workers[0]!.commands.filter(({ type }) => type === "initialize"),
+      ).toHaveLength(1);
+      expect(
+        workers[0]!.commands.filter(({ type }) => type === "dispose"),
+      ).toHaveLength(0);
+      expect(
+        workers[0]!.commands.filter(({ type }) => type === "startDuel"),
+      ).toHaveLength(2);
+      expect(latestState).toMatchObject({
+        status: "active",
+        context: { workerGeneration: 1, sessionGeneration: 2 },
+        duelLog: [],
+        presentationEvents: [],
+        result: null,
+      });
+
+      // Normal post-duel reset returns to idle on the same warm Worker.
+      workers[0]!.emit({
+        type: "result",
+        result: { type: "completed", winner: 0, loser: 1, reason: 1 },
+      });
+      await expect(store.reset()).resolves.toBe(true);
+      expect(workers).toHaveLength(1);
+      expect(latestState).toMatchObject({
+        status: "idle",
+        context: { workerGeneration: 1, sessionGeneration: 3 },
+        result: null,
+      });
+      expect(client.requestDiagnostics()).toBe(false);
+      expect(client.restore()).toBe(false);
+
+      // Starting another duel from idle still reuses Worker #1.
+      expect(
+        store.start(
+          preset("chapter-one-practice"),
+          preset("chapter-one-starter"),
+        ),
+      ).toBe(true);
+      expect(workers).toHaveLength(1);
+      expect(latestState).toMatchObject({
+        status: "active",
+        context: { workerGeneration: 1, sessionGeneration: 4 },
+      });
+    } finally {
+      unsubscribe();
+      const disposal = store.destroy();
+      workers[0]!.emit({ type: "disposed", clean: true });
+      await disposal;
+    }
+  });
+
+  it("replaces the Worker on crash or unclean disposal and recovers cleanly via retry", async () => {
+    const { client, workers } = createHarness();
+    const store = createDuelStore(client, TEST_RUNTIME_SOURCE);
+    let latestStatus = "";
+    const unsubscribe = store.subscribe((state) => {
+      latestStatus = state.status;
+    });
+    try {
+      store.initialize();
+      await vi.waitFor(() => expect(workers[0]!.commands).toHaveLength(1));
+      workers[0]!.emit({ type: "ready", coreVersion: [11, 0] });
+      store.start(
+        preset("chapter-one-starter"),
+        preset("chapter-one-practice"),
+      );
+
+      // Unhandled Worker crash terminates Worker #1 and spawns replacement Worker #2.
+      workers[0]!.emitError("Simulated fatal worker crash");
+      expect(workers[0]!.terminated).toBe(true);
+      expect(workers).toHaveLength(2);
+      expect(latestStatus).toBe("failed");
+      expect(client.canReuse).toBe(false);
+      expect(client.needsInitialize).toBe(true);
+
+      // retry() initializes the already-spawned replacement Worker #2 without
+      // wasting a third Worker spawn, then replays the last started pair on ready.
+      await expect(store.retry()).resolves.toBe(true);
+      expect(workers).toHaveLength(2);
+      await vi.waitFor(() => expect(workers[1]!.commands).toHaveLength(1));
+      expect(workers[1]!.commands[0]?.type).toBe("initialize");
+      workers[1]!.emit({ type: "ready", coreVersion: [11, 0] });
+      expect(workers[1]!.commands[1]?.type).toBe("startDuel");
+      expect(latestStatus).toBe("active");
+
+      // Unclean disposal (replacementRequired) also replaces Worker #2 cleanly.
+      workers[1]!.emit({
+        type: "error",
+        error: {
+          code: "engine_error",
+          message: "cleanup uncertain",
+          recoverable: false,
+        },
+      });
+      workers[1]!.emit({ type: "disposed", clean: false });
+      expect(workers[1]!.terminated).toBe(true);
+      expect(workers).toHaveLength(3);
+      expect(client.canReuse).toBe(false);
+      expect(client.needsInitialize).toBe(true);
+
+      await expect(store.retry()).resolves.toBe(true);
+      expect(workers).toHaveLength(3);
+      await vi.waitFor(() => expect(workers[2]!.commands).toHaveLength(1));
+      workers[2]!.emit({ type: "ready", coreVersion: [11, 0] });
+      expect(workers[2]!.commands[1]?.type).toBe("startDuel");
+      expect(latestStatus).toBe("active");
+    } finally {
+      unsubscribe();
+      const disposal = store.destroy();
+      workers.at(-1)!.emit({ type: "disposed", clean: true });
+      await disposal;
+    }
+  });
 });
 
 describe("bot host bridge lifecycle", () => {

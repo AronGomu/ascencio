@@ -2,6 +2,11 @@ import type { BotSelection } from "../duel/contracts/bot-selection.ts";
 import { botHostCall, type BotHostCall } from "./bots/package-host.ts";
 import type { BattleRuntimeSource } from "../ports/index.ts";
 import {
+  isValidatedBattleRuntimeInput,
+  parseBattleRuntimeInput,
+} from "../ports/battle-runtime-source.ts";
+import { packBattleRuntimeForTransfer } from "../ports/battle-runtime-pack.ts";
+import {
   parseDuelCommand,
   type DuelCommand,
 } from "../duel/contracts/duel-command.ts";
@@ -64,6 +69,10 @@ export interface DuelWorkerDisposalResult {
 
 export interface DuelClient {
   readonly context: DuelClientContext;
+  /** True when the current Worker is initialized, healthy, and idle for warm reuse. */
+  readonly canReuse?: boolean;
+  /** True when a freshly spawned replacement Worker is waiting for `initialize()`. */
+  readonly needsInitialize?: boolean;
   subscribe(listener: DuelClientListener): () => void;
   initialize(source: BattleRuntimeSource): boolean;
   startDuel(
@@ -72,6 +81,7 @@ export interface DuelClient {
     opponent: DuelDeckSelection,
     bot?: BotSelection,
   ): DuelClientContext | null;
+  resetSession?(): DuelClientContext | null;
   respond(promptId: PromptId, choiceIds: readonly ChoiceId[]): boolean;
   surrender(): boolean;
   requestDiagnostics(): boolean;
@@ -105,9 +115,11 @@ export class DuelWorkerClient implements DuelClient {
   #worker: DuelWorkerPort | null = null;
   #workerGeneration = 0;
   #sessionGeneration = 0;
+  #hasSession = false;
   #initializeSent = false;
   #ready = false;
   #active = false;
+  #replacementRequired = false;
   #currentPromptId: PromptId | null = null;
   #lastResponsePromptId: PromptId | null = null;
   #respondedPromptIds = new Set<PromptId>();
@@ -145,6 +157,31 @@ export class DuelWorkerClient implements DuelClient {
 
   get context(): DuelClientContext {
     return this.#context();
+  }
+
+  get canReuse(): boolean {
+    return (
+      !this.#closed &&
+      this.#worker !== null &&
+      this.#ready &&
+      !this.#active &&
+      !this.#restorePending &&
+      !this.#replacementRequired &&
+      this.#shutdown === null &&
+      this.#replacement === null
+    );
+  }
+
+  get needsInitialize(): boolean {
+    return (
+      !this.#closed &&
+      this.#worker !== null &&
+      !this.#initializeSent &&
+      !this.#ready &&
+      !this.#replacementRequired &&
+      this.#shutdown === null &&
+      this.#replacement === null
+    );
   }
 
   subscribe(listener: DuelClientListener): () => void {
@@ -241,7 +278,8 @@ export class DuelWorkerClient implements DuelClient {
       this.#worker === null ||
       !this.#ready ||
       this.#active ||
-      this.#sessionGeneration !== 0 ||
+      this.#restorePending ||
+      this.#replacementRequired ||
       this.#shutdown !== null
     ) {
       return null;
@@ -264,10 +302,23 @@ export class DuelWorkerClient implements DuelClient {
       return null;
     }
     this.#sessionGeneration = nextSessionGeneration;
+    this.#hasSession = true;
     this.#startWatchdog(
       this.#commandTimeoutMs,
       `Duel Worker did not start the duel within ${this.#commandTimeoutMs}ms`,
     );
+    return this.#context();
+  }
+
+  resetSession(): DuelClientContext | null {
+    if (!this.canReuse) return null;
+    this.#sessionGeneration += 1;
+    this.#hasSession = false;
+    this.#currentPromptId = null;
+    this.#lastResponsePromptId = null;
+    this.#respondedPromptIds = new Set();
+    this.#diagnosticsPending = false;
+    this.#clearDiagnosticsWatchdog();
     return this.#context();
   }
 
@@ -298,7 +349,7 @@ export class DuelWorkerClient implements DuelClient {
       !this.#closed &&
       this.#worker !== null &&
       this.#ready &&
-      this.#sessionGeneration > 0 &&
+      this.#hasSession &&
       !this.#diagnosticsPending &&
       this.#shutdown === null &&
       this.#sendDiagnosticsRequest()
@@ -313,7 +364,7 @@ export class DuelWorkerClient implements DuelClient {
       this.#closed ||
       this.#worker === null ||
       !this.#ready ||
-      this.#sessionGeneration === 0 ||
+      !this.#hasSession ||
       this.#active ||
       this.#restorePending ||
       this.#shutdown !== null
@@ -376,9 +427,11 @@ export class DuelWorkerClient implements DuelClient {
     if (this.#closed) return false;
     this.#workerGeneration += 1;
     this.#sessionGeneration = 0;
+    this.#hasSession = false;
     this.#initializeSent = false;
     this.#ready = false;
     this.#active = false;
+    this.#replacementRequired = false;
     this.#currentPromptId = null;
     this.#lastResponsePromptId = null;
     this.#respondedPromptIds = new Set();
@@ -536,7 +589,8 @@ export class DuelWorkerClient implements DuelClient {
     if (generation !== this.#workerGeneration || this.#worker === null) return;
     let event: DuelWorkerEvent;
     try {
-      event = parseDuelWorkerEvent(value);
+      // `MessageEvent.data` is already freshly deserialized across `postMessage`.
+      event = parseDuelWorkerEvent(value, { clone: false });
     } catch (error) {
       if (this.#shutdown !== null || this.#disposalResolver !== null) return;
       this.#log("error", {
@@ -635,6 +689,24 @@ export class DuelWorkerClient implements DuelClient {
     const worker = this.#worker;
     if (worker === null) return false;
     try {
+      if (command.type === "initialize") {
+        const validated = isValidatedBattleRuntimeInput(command.runtime)
+          ? command.runtime
+          : parseBattleRuntimeInput(command.runtime);
+        const packed = packBattleRuntimeForTransfer(validated);
+        if (packed !== null) {
+          worker.postMessage(
+            packed.command as unknown as DuelCommand,
+            packed.transfer,
+          );
+          return true;
+        }
+        worker.postMessage(
+          { type: "initialize", runtime: validated },
+          transfer,
+        );
+        return true;
+      }
       worker.postMessage(parseDuelCommand(command), transfer);
       return true;
     } catch (error) {
@@ -652,6 +724,7 @@ export class DuelWorkerClient implements DuelClient {
 
   #replaceWorkerAfterBoundaryFailure(generation: number): void {
     if (generation !== this.#workerGeneration || this.#worker === null) return;
+    this.#replacementRequired = true;
     this.#clearWatchdog();
     this.#clearDiagnosticsWatchdog();
     this.#log("error", {
@@ -676,6 +749,7 @@ export class DuelWorkerClient implements DuelClient {
       this.#disposalResolver !== null
     )
       return;
+    this.#replacementRequired = true;
     this.#clearWatchdog();
     this.#clearDiagnosticsWatchdog();
     const context = this.#context();

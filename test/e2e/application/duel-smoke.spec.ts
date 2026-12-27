@@ -1114,7 +1114,7 @@ test("duel HUD keeps hidden stacks count-only and tray image work mounted on dem
   });
 });
 
-test("repeated restart replaces the Worker and clears presentation state", async ({
+test("repeated restart reuses the warm Worker and clears presentation state", async ({
   page,
 }) => {
   await openDuel(page);
@@ -1148,7 +1148,12 @@ test("repeated restart replaces the Worker and clears presentation state", async
     await expect(surrenderedHeading).toBeFocused();
     await page.getByRole("button", { name: "Start another duel" }).click();
     await expect
-      .poll(async () => (await readCapture(page)).workers)
+      .poll(
+        async () =>
+          (await readCapture(page)).commands.filter(
+            ({ type }) => type === "startDuel",
+          ).length,
+      )
       .toBe(cycle + 1);
   }
   await expect(
@@ -1157,11 +1162,15 @@ test("repeated restart replaces the Worker and clears presentation state", async
     timeout: 120_000,
   });
   const capture = await readCapture(page);
+  expect(capture.workers).toBe(1);
   expect(
     capture.commands.filter(({ type }) => type === "dispose"),
-  ).toHaveLength(2);
+  ).toHaveLength(0);
   expect(
     capture.commands.filter(({ type }) => type === "initialize"),
+  ).toHaveLength(1);
+  expect(
+    capture.commands.filter(({ type }) => type === "startDuel"),
   ).toHaveLength(3);
 });
 

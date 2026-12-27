@@ -6,7 +6,10 @@ import { tick } from "svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type * as DeckCatalogIndexModule from "../../../src/decks/catalog/deck-catalog-index-base.ts";
 import type * as DeckCatalogModule from "../../../src/decks/catalog/deck-catalog.ts";
-import { PROTOTYPE_RULESET } from "../../../src/decks/validation/index.ts";
+import {
+  PROTOTYPE_RULESET,
+  quantityLimit,
+} from "../../../src/decks/validation/index.ts";
 import { syntheticCatalog } from "../../fixtures/synthetic-catalog.ts";
 
 /* The catalog's cost is one lower-cased copy of 14,551 names. The index pays
@@ -142,5 +145,39 @@ describe("the catalog searches through the index", () => {
 
     expect(buildSpy.mock.calls.length).toBe(buildsBeforeTag);
     expect(filterIndexSpy.mock.calls.length).toBeGreaterThan(filtersBeforeTag);
+  });
+
+  it("skips refiltering on live copy edits until a card crosses its availability limit", async () => {
+    const view = renderCatalog();
+    await tick();
+    const targetCode = CARDS.find(
+      (card) => quantityLimit(PROTOTYPE_RULESET, card.code) === 3,
+    )!.code;
+    const filtersAfterMount = filterIndexSpy.mock.calls.length;
+
+    await view.rerender({
+      cards: CARDS,
+      ruleset: PROTOTYPE_RULESET,
+      copies: new Map([[targetCode, 1]]),
+    });
+    await tick();
+    await view.rerender({
+      cards: CARDS,
+      ruleset: PROTOTYPE_RULESET,
+      copies: new Map([[targetCode, 2]]),
+    });
+    await tick();
+    expect(filterIndexSpy.mock.calls.length).toBe(filtersAfterMount);
+
+    await view.rerender({
+      cards: CARDS,
+      ruleset: PROTOTYPE_RULESET,
+      copies: new Map([[targetCode, 3]]),
+    });
+    await tick();
+    expect(filterIndexSpy.mock.calls.length).toBe(filtersAfterMount + 1);
+    expect(
+      view.container.querySelector(`[data-cy="catalog-tile-${targetCode}"]`),
+    ).toBeNull();
   });
 });

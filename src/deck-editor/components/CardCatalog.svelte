@@ -6,6 +6,7 @@
     type AdvancedDeckCatalogFilters,
     catalogTypeOptions,
     EMPTY_CATALOG_FILTERS,
+    type CatalogTypeTag,
     type DeckCatalogFilters,
     buildDeckCatalogIndex,
     filterQuickDeckCatalogIndex,
@@ -26,7 +27,10 @@
   import { OverlayScrollbar } from "../../shared-svelte-ui/scrollbar/index.ts";
   import CardTile from "./CardTile.svelte";
   import type CatalogTypeInputComponent from "./CatalogTypeInput.svelte";
-  import type { AdvancedSearchHost } from "../advanced-search-loader.ts";
+  import type {
+    AdvancedSearchHost,
+    AdvancedSearchSession,
+  } from "../advanced-search-loader.ts";
 
   export let images: CardImageSource | null = null;
   let tileUrls: ReadonlyMap<string, string> = new Map();
@@ -109,31 +113,171 @@
     },
   );
 
-  $: typeOptions = catalogTypeOptions(cards);
-  $: index = buildDeckCatalogIndex(cards);
+  // eslint-disable-next-line svelte/prefer-svelte-reactivity -- non-reactive snapshot updated synchronously with exhaustedKey
+  const exhaustedCodes = new Set<number>();
+
+  const catalogCache: {
+    cards: readonly DeckBuilderCardView[] | null;
+    typeOptions: readonly CatalogTypeTag[];
+    index: ReturnType<typeof buildDeckCatalogIndex> | null;
+  } = {
+    cards: null,
+    typeOptions: [],
+    index: null,
+  };
+
+  const filterCache: {
+    index: ReturnType<typeof buildDeckCatalogIndex> | null;
+    filters: DeckCatalogFilters | null;
+    advancedFilters: AdvancedDeckCatalogFilters | null;
+    ruleset: PinnedDeckRuleset | null;
+    ownership: CardOwnership | null;
+    exhaustedKey: string | null;
+    session: AdvancedSearchSession | null;
+  } = {
+    index: null,
+    filters: null,
+    advancedFilters: null,
+    ruleset: null,
+    ownership: null,
+    exhaustedKey: null,
+    session: null,
+  };
+
+  const imageSyncCache: {
+    images: CardImageSource | null;
+    visible: readonly DeckBuilderCardView[] | null;
+  } = {
+    images: null,
+    visible: null,
+  };
+
+  let typeOptions: readonly CatalogTypeTag[] = [];
+  let index: ReturnType<typeof buildDeckCatalogIndex> = buildDeckCatalogIndex(
+    [],
+  );
+
+  function computeExhaustedKey(
+    currentCopies: ReadonlyMap<number, number>,
+    currentOwnership: CardOwnership,
+    currentRuleset: PinnedDeckRuleset,
+  ): string {
+    if (currentCopies.size === 0) {
+      if (exhaustedCodes.size > 0) exhaustedCodes.clear();
+      return "";
+    }
+    let list: number[] | null = null;
+    for (const [code, count] of currentCopies) {
+      if (count <= 0) continue;
+      const limit = quantityLimit(currentRuleset, code);
+      if (limit <= 0) continue;
+      if (availableCopies(code, currentOwnership, limit, count) <= 0) {
+        if (list === null) list = [code];
+        else list.push(code);
+      }
+    }
+    if (list === null) {
+      if (exhaustedCodes.size > 0) exhaustedCodes.clear();
+      return "";
+    }
+    if (list.length > 1) list.sort((a, b) => a - b);
+    exhaustedCodes.clear();
+    for (let i = 0; i < list.length; i++) exhaustedCodes.add(list[i]!);
+    return list.join(",");
+  }
+
+  function makeIsAvailable(
+    currentRuleset: PinnedDeckRuleset,
+    currentOwnership: CardOwnership,
+    currentAdvanced: AdvancedDeckCatalogFilters | null,
+    exhausted: ReadonlySet<number>,
+  ): (card: DeckBuilderCardView) => boolean {
+    const restriction = currentAdvanced?.restriction ?? null;
+    if (
+      restriction === null &&
+      currentOwnership.isUnlimited &&
+      currentRuleset.quantityByCode.size === 0 &&
+      exhausted.size === 0
+    ) {
+      return () => true;
+    }
+    if (restriction === null && currentOwnership.isUnlimited) {
+      return (card) =>
+        quantityLimit(currentRuleset, card.code) > 0 &&
+        !exhausted.has(card.code);
+    }
+    return (card) => {
+      const limit = quantityLimit(currentRuleset, card.code);
+      if (restriction !== null && limit !== restriction) return false;
+      if (limit <= 0 || exhausted.has(card.code)) return false;
+      return (
+        currentOwnership.isUnlimited ||
+        currentOwnership.ownedCount(card.code) > 0
+      );
+    };
+  }
+
+  /* Svelte legacy reactivity treats identical object/array prop references as
+     dirty via `safe_not_equal`, so guard expensive 14.5k-card derivations by
+     strict reference identity. */
+  $: if (cards !== catalogCache.cards) {
+    catalogCache.cards = cards;
+    catalogCache.typeOptions = catalogTypeOptions(cards);
+    catalogCache.index = buildDeckCatalogIndex(cards);
+    typeOptions = catalogCache.typeOptions;
+    index = catalogCache.index;
+  }
+  $: exhaustedKey = computeExhaustedKey(copies, ownership, ruleset);
   $: {
-    void copies;
-    void ownership;
-    void ruleset;
-    const query =
-      advancedFilters === null
-        ? null
-        : { ...filters, advanced: advancedFilters };
     const session = advancedHost.session;
-    results =
-      query === null
-        ? filterQuickDeckCatalogIndex(index, filters, isAvailable)
-        : session!.filter(index, query, isAvailable);
-    if (query !== null) session!.setResultCount(results.length);
+    if (
+      index !== filterCache.index ||
+      filters !== filterCache.filters ||
+      advancedFilters !== filterCache.advancedFilters ||
+      ruleset !== filterCache.ruleset ||
+      ownership !== filterCache.ownership ||
+      exhaustedKey !== filterCache.exhaustedKey ||
+      session !== filterCache.session
+    ) {
+      filterCache.index = index;
+      filterCache.filters = filters;
+      filterCache.advancedFilters = advancedFilters;
+      filterCache.ruleset = ruleset;
+      filterCache.ownership = ownership;
+      filterCache.exhaustedKey = exhaustedKey;
+      filterCache.session = session;
+      const available = makeIsAvailable(
+        ruleset,
+        ownership,
+        advancedFilters,
+        exhaustedCodes,
+      );
+      const query =
+        advancedFilters === null
+          ? null
+          : { ...filters, advanced: advancedFilters };
+      results =
+        query === null
+          ? filterQuickDeckCatalogIndex(index, filters, available)
+          : session!.filter(index, query, available);
+      if (query !== null) session!.setResultCount(results.length);
+    }
   }
   $: visible = observerSupported
     ? results.slice(0, visibleCount)
     : results.slice(0, FALLBACK_RESULT_CAP);
-  $: tileImages.synchronize(
-    images,
-    visible.map(({ code }) => code),
-    [],
-  );
+  $: if (
+    images !== imageSyncCache.images ||
+    visible !== imageSyncCache.visible
+  ) {
+    imageSyncCache.images = images;
+    imageSyncCache.visible = visible;
+    tileImages.synchronize(
+      images,
+      visible.map(({ code }) => code),
+      [],
+    );
+  }
   $: fallbackTruncated =
     !observerSupported && results.length > FALLBACK_RESULT_CAP;
   $: ceilingTruncated =
@@ -189,16 +333,6 @@
 
   function resetResultWindow(): void {
     visibleCount = INITIAL_RESULT_WINDOW;
-  }
-
-  function isAvailable(card: DeckBuilderCardView): boolean {
-    const limit = quantityLimit(ruleset, card.code);
-    return (
-      (advancedFilters?.restriction == null ||
-        limit === advancedFilters.restriction) &&
-      availableCopies(card.code, ownership, limit, copies.get(card.code) ?? 0) >
-        0
-    );
   }
 
   function openAdvancedSearch(): void {

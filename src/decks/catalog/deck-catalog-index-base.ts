@@ -1,9 +1,6 @@
 import type { DeckBuilderCardView } from "./ocg-card-mapper.ts";
 import { compareDeckCatalogCards } from "./deck-catalog-order.ts";
-import {
-  cardMatchesCatalogType,
-  type DeckCatalogFilters,
-} from "./deck-catalog-types.ts";
+import type { DeckCatalogFilters } from "./deck-catalog-types.ts";
 
 export { compareDeckCatalogCards } from "./deck-catalog-order.ts";
 
@@ -78,15 +75,59 @@ export function filterQuickDeckCatalogIndex(
   filters: DeckCatalogFilters,
   isAvailable: (card: DeckBuilderCardView) => boolean,
 ): readonly DeckBuilderCardView[] {
+  const order = deckCatalogSortOrder(index);
+  const { cards, lowerNames } = index;
   const name = filters.name.trim().toLowerCase();
   const out: DeckBuilderCardView[] = [];
-  cardLoop: for (let offset = 0; offset < index.cards.length; offset++) {
-    const card = index.cards[offset]!;
+  if (filters.types.length === 0) {
+    if (name.length === 0) {
+      for (let position = 0; position < order.length; position++) {
+        const card = cards[order[position]!]!;
+        if (isAvailable(card)) out.push(card);
+      }
+    } else {
+      for (let position = 0; position < order.length; position++) {
+        const offset = order[position]!;
+        const card = cards[offset]!;
+        if (lowerNames[offset]!.includes(name) && isAvailable(card))
+          out.push(card);
+      }
+    }
+    return Object.freeze(out);
+  }
+  let family: string | null = null;
+  let attribute: string | null = null;
+  let race: string | null = null;
+  const subtypes: string[] = [];
+  for (const tag of filters.types)
+    switch (tag.category) {
+      case "family":
+        if (family !== null && family !== tag.value) return Object.freeze([]);
+        family = tag.value;
+        break;
+      case "attribute":
+        if (attribute !== null && attribute !== tag.value)
+          return Object.freeze([]);
+        attribute = tag.value;
+        break;
+      case "race":
+        if (race !== null && race !== tag.value) return Object.freeze([]);
+        race = tag.value;
+        break;
+      case "subtype":
+        if (!subtypes.includes(tag.value)) subtypes.push(tag.value);
+    }
+  cardLoop: for (let position = 0; position < order.length; position++) {
+    const offset = order[position]!;
+    if (name.length > 0 && !lowerNames[offset]!.includes(name)) continue;
+    const card = cards[offset]!;
+    if (family !== null && card.family !== family) continue;
+    if (attribute !== null && card.attribute !== attribute) continue;
+    if (race !== null && card.race !== race) continue;
+    for (let subtype = 0; subtype < subtypes.length; subtype++)
+      if (!card.subtypes.includes(subtypes[subtype]!)) continue cardLoop;
     if (!isAvailable(card)) continue;
-    if (name && !index.lowerNames[offset]!.includes(name)) continue;
-    for (const tag of filters.types)
-      if (!cardMatchesCatalogType(card, tag)) continue cardLoop;
     out.push(card);
   }
-  return Object.freeze(out.sort(compareDeckCatalogCards));
+  return Object.freeze(out);
 }

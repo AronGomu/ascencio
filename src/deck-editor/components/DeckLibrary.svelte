@@ -3,6 +3,7 @@
   import { handleModalKeydown } from "../focus-trap.ts";
   import {
     DeckSelectScreen,
+    type DeckTileModel,
     type DecklistRow,
     type DecklistView,
   } from "../../deck-select/index.ts";
@@ -68,18 +69,96 @@
       }),
   );
   onDestroy(() => libraryImages.dispose());
+  function uniqueSelectedCodes(
+    deck: DeckRecord | undefined,
+    cards: ReadonlyMap<number, DeckBuilderCardView>,
+  ): readonly number[] {
+    if (deck === undefined) return [];
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity -- local temporary dedup set
+    const seen = new Set<number>();
+    const codes: number[] = [];
+    for (const list of [deck.main, deck.extra, deck.side]) {
+      for (let i = 0; i < list.length; i++) {
+        const code = list[i]!;
+        if (!seen.has(code) && cards.has(code)) {
+          seen.add(code);
+          codes.push(code);
+        }
+      }
+    }
+    return codes;
+  }
+
+  function selectedImageSignature(
+    codes: readonly number[],
+    source: CardImageSource | null,
+    urls: ReadonlyMap<string, string>,
+    variant: "cropped" | "full",
+  ): string {
+    if (source === null || codes.length === 0) return "";
+    let signature = "";
+    for (let i = 0; i < codes.length; i++) {
+      const code = codes[i]!;
+      const url = urls.get(`${code}:${variant}`);
+      if (url !== undefined) signature += `${code}=${url}\n`;
+    }
+    return signature;
+  }
+
+  const tileCache: {
+    base: readonly DeckTileModel[];
+    source: CardImageSource | null;
+    tiles: readonly DeckTileModel[];
+  } = {
+    base: [],
+    source: null,
+    tiles: [],
+  };
+
+  function applyCoverImages(
+    base: readonly DeckTileModel[],
+    coverKeys: readonly (string | null)[],
+    source: CardImageSource | null,
+    urls: ReadonlyMap<string, string>,
+  ): readonly DeckTileModel[] {
+    if (source === null) {
+      tileCache.base = base;
+      tileCache.source = null;
+      tileCache.tiles = base;
+      return base;
+    }
+    const canReuse =
+      base === tileCache.base &&
+      source === tileCache.source &&
+      tileCache.tiles.length === base.length;
+    let changed = !canReuse;
+    const next = new Array<DeckTileModel>(base.length);
+    for (let i = 0; i < base.length; i++) {
+      const coverKey = coverKeys[i]!;
+      const url = coverKey === null ? null : (urls.get(coverKey) ?? null);
+      if (canReuse && tileCache.tiles[i]!.coverImageUrl === url) {
+        next[i] = tileCache.tiles[i]!;
+      } else {
+        changed = true;
+        next[i] = { ...base[i]!, coverImageUrl: url };
+      }
+    }
+    tileCache.base = base;
+    tileCache.source = source;
+    if (!changed) return tileCache.tiles;
+    tileCache.tiles = next;
+    return next;
+  }
+
   $: coverCodes = decks
     .map(deckCoverCardCode)
     .filter((code): code is number => code !== null && catalog.has(code));
+  $: tileCoverKeys = decks.map((deck) => {
+    const code = deckCoverCardCode(deck);
+    return code === null ? null : `${code}:cropped`;
+  });
   $: selectedDeck = decks.find((deck) => deck.id === selectedKey);
-  $: selectedCodes =
-    selectedDeck === undefined
-      ? []
-      : [
-          ...selectedDeck.main,
-          ...selectedDeck.extra,
-          ...selectedDeck.side,
-        ].filter((code) => catalog.has(code));
+  $: selectedCodes = uniqueSelectedCodes(selectedDeck, catalog);
   $: libraryImages.synchronize(images, coverCodes, selectedCodes);
 
   $: if (message !== null && message !== toastedMessage) {
@@ -95,17 +174,8 @@
       createName.trim().length > 0 &&
       deck.name.toLocaleLowerCase() === createName.trim().toLocaleLowerCase(),
   );
-  $: tiles = deckLibraryTiles(decks, catalog, { defaultDeckId }).map(
-    (tile, index) => {
-      if (images === null) return tile;
-      const code = deckCoverCardCode(decks[index]!);
-      return {
-        ...tile,
-        coverImageUrl:
-          code === null ? null : (imageUrls.get(`${code}:cropped`) ?? null),
-      };
-    },
-  );
+  $: baseTiles = deckLibraryTiles(decks, catalog, { defaultDeckId });
+  $: tiles = applyCoverImages(baseTiles, tileCoverKeys, images, imageUrls);
 
   /* The screen names a deck by the key it was given, which is the deck's id;
      the record behind it carries the revision a delete has to quote. */
@@ -135,19 +205,21 @@
   /* The decks are already in memory — they are the ones the library is
      rendering — so the promise the screen asks for is a resolved one.
 
-     Both the pool and the catalog are arguments rather than captures, so the
-     reactive statement below hands over a new resolver whenever either
-     changes. That identity is what the screen re-resolves the docked list on,
-     and at no other time: a deck deleted while it was the focused one would
-     otherwise leave its decklist sitting in the dock. */
+     Both the pool, catalog, image source, and the selected deck's cropped
+     image signature are arguments rather than unrelated cover URLs, so the
+     reactive statement below hands over a new resolver only when deck data or
+     the focused deck's own row art changes — never when unrelated cover tiles
+     finish loading. */
   function decklistResolver(
     pool: readonly DeckRecord[],
     cards: ReadonlyMap<number, DeckBuilderCardView>,
     source: CardImageSource | null,
-    urls: ReadonlyMap<string, string>,
+    _selectedArtSignature: string,
   ): (key: string) => Promise<DecklistView | null> {
+    void _selectedArtSignature;
     return (key) => {
       const deck = pool.find((candidate) => candidate.id === key);
+      const urls = imageUrls;
       return Promise.resolve(
         deck === undefined
           ? null
@@ -160,18 +232,36 @@
     };
   }
 
-  $: decklistFor = decklistResolver(decks, catalog, images, imageUrls);
-  $: cardImageFor = imageResolver(images, imageUrls, catalog);
+  $: selectedCroppedSignature = selectedImageSignature(
+    selectedCodes,
+    images,
+    imageUrls,
+    "cropped",
+  );
+  $: selectedFullSignature = selectedImageSignature(
+    selectedCodes,
+    images,
+    imageUrls,
+    "full",
+  );
+  $: decklistFor = decklistResolver(
+    decks,
+    catalog,
+    images,
+    selectedCroppedSignature,
+  );
+  $: cardImageFor = imageResolver(images, catalog, selectedFullSignature);
 
   function imageResolver(
     source: CardImageSource | null,
-    urls: ReadonlyMap<string, string>,
     cards: ReadonlyMap<number, DeckBuilderCardView>,
+    _selectedFullArtSignature: string,
   ): (code: number) => string | null {
+    void _selectedFullArtSignature;
     return (code) =>
       source === null
         ? (cards.get(code)?.imageUrl ?? null)
-        : (urls.get(`${code}:full`) ?? null);
+        : (imageUrls.get(`${code}:full`) ?? null);
   }
 
   function openCreateDialog(): void {

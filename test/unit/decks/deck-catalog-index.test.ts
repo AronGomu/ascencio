@@ -8,6 +8,7 @@ import {
 import {
   buildDeckCatalogIndex,
   filterDeckCatalogIndex,
+  filterQuickDeckCatalogIndex,
 } from "../../../src/decks/catalog/deck-catalog-index.ts";
 import { PROTOTYPE_CATALOG } from "../../fixtures/catalog.ts";
 import { availableCopies } from "../../../src/deck-editor/catalog-availability.ts";
@@ -360,5 +361,21 @@ describe("deck-catalog-index", () => {
         AVAILABLE,
       ).map(({ name }) => name),
     ).toEqual(["Dark Magician"]);
+    expect(
+      filterQuickDeckCatalogIndex(
+        buildDeckCatalogIndex([...PROTOTYPE_CATALOG].reverse()),
+        { name: "", types: filters.types },
+        AVAILABLE,
+      ).map(({ name }) => name),
+    ).toEqual(["Dark Magician"]);
+    expect(
+      filterQuickDeckCatalogIndex(
+        buildDeckCatalogIndex([...PROTOTYPE_CATALOG].reverse()),
+        { name: "", types: [] },
+        AVAILABLE,
+      ),
+    ).toEqual(
+      filterDeckCatalog(PROTOTYPE_CATALOG, EMPTY_DECK_CATALOG_QUERY, AVAILABLE),
+    );
   });
 });

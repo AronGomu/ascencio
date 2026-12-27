@@ -18,7 +18,6 @@
     type CardOwnership,
   } from "../../decks/validation/index.ts";
   import { getContext, onDestroy, tick } from "svelte";
-  import { SvelteMap } from "svelte/reactivity";
   import type { DeckBuilderState } from "../deck-editor-store.ts";
   import CardCatalog from "./CardCatalog.svelte";
   import { TOAST_CONTEXT_KEY, type ToastPublisher } from "../../shell/index.ts";
@@ -235,9 +234,20 @@
   }
 
   function countCopies(value: DeckRecord): ReadonlyMap<number, number> {
-    const result = new SvelteMap<number, number>();
-    for (const code of [...value.main, ...value.extra, ...value.side])
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity -- immutable snapshot rebuilt per deck edit
+    const result = new Map<number, number>();
+    for (let i = 0; i < value.main.length; i++) {
+      const code = value.main[i]!;
       result.set(code, (result.get(code) ?? 0) + 1);
+    }
+    for (let i = 0; i < value.extra.length; i++) {
+      const code = value.extra[i]!;
+      result.set(code, (result.get(code) ?? 0) + 1);
+    }
+    for (let i = 0; i < value.side.length; i++) {
+      const code = value.side[i]!;
+      result.set(code, (result.get(code) ?? 0) + 1);
+    }
     return result;
   }
 
@@ -835,6 +845,7 @@
             {catalog}
             {ruleset}
             {ownership}
+            {copies}
             {selectedCode}
             {picked}
             filled={tabs}

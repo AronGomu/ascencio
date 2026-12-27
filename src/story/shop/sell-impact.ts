@@ -30,37 +30,57 @@ export function decksBrokenBySale(
   state: StoryState,
   items: readonly { readonly code: number; readonly quantity: number }[],
 ): readonly SaleDeckImpact[] {
+  if (state.decks.length === 0 || items.length === 0) return [];
   /* Totalled per code before anything is projected, exactly as the reducer
      totals the receipt: two rows naming one card are one sale of both. */
-  const sold = new Map<number, number>();
-  for (const { code, quantity } of items)
-    if (quantity > 0) sold.set(code, (sold.get(code) ?? 0) + quantity);
-  if (sold.size === 0) return [];
-
-  const remaining: Record<number, number> = { ...state.collection };
-  for (const [code, quantity] of sold)
-    /* Never below zero: the stepper caps at what is owned and the reducer
-       refuses a receipt that would go further, and a negative count is a
-       collection no reader of this save is allowed to see. */
-    remaining[code] = Math.max(0, (remaining[code] ?? 0) - quantity);
+  const soldQuantity = new Map<number, number>();
+  for (let i = 0; i < items.length; i++) {
+    const { code, quantity } = items[i]!;
+    if (quantity > 0)
+      soldQuantity.set(code, (soldQuantity.get(code) ?? 0) + quantity);
+  }
+  if (soldQuantity.size === 0) return [];
 
   const owned = storyCardOwnership(state);
-  /* Built from the hypothetical save rather than the live one: the reader
-     binds the collection it is handed, so this is the only way to ask what
-     the player would own once the sale went through. */
-  const afterSale = storyCardOwnership({ ...state, collection: remaining });
+  let orderByCode: Map<number, number> | null = null;
+  const getOrderByCode = (): Map<number, number> => {
+    if (orderByCode === null) {
+      orderByCode = new Map<number, number>();
+      let order = 0;
+      for (const code of soldQuantity.keys()) orderByCode.set(code, order++);
+    }
+    return orderByCode;
+  };
 
   const impacts: SaleDeckImpact[] = [];
-  for (const deck of state.decks) {
-    const used = new Map<number, number>();
-    for (const code of [...deck.main, ...deck.extra, ...deck.side])
-      used.set(code, (used.get(code) ?? 0) + 1);
-    const codes = [...sold.keys()].filter((code) => {
-      const count = used.get(code) ?? 0;
-      return (
-        count > afterSale.ownedCount(code) && count <= owned.ownedCount(code)
-      );
-    });
+  const used = new Map<number, number>();
+  const countZone = (zone: readonly number[]): void => {
+    for (let i = 0; i < zone.length; i++) {
+      const code = zone[i]!;
+      if (soldQuantity.has(code)) used.set(code, (used.get(code) ?? 0) + 1);
+    }
+  };
+  for (let i = 0; i < state.decks.length; i++) {
+    const deck = state.decks[i]!;
+    used.clear();
+    countZone(deck.main);
+    countZone(deck.extra);
+    countZone(deck.side);
+    if (used.size === 0) continue;
+    const codes: number[] = [];
+    for (const [code, count] of used) {
+      const ownedBefore = owned.ownedCount(code);
+      if (ownedBefore === 0 || count > ownedBefore) continue;
+      /* Never below zero: the stepper caps at what is owned and the reducer
+         refuses a receipt that would go further, and a negative count is a
+         collection no reader of this save is allowed to see. */
+      const ownedAfter = Math.max(0, ownedBefore - soldQuantity.get(code)!);
+      if (count > ownedAfter) codes.push(code);
+    }
+    if (codes.length > 1) {
+      const order = getOrderByCode();
+      codes.sort((a, b) => order.get(a)! - order.get(b)!);
+    }
     if (codes.length > 0)
       impacts.push({ deckId: deck.id, deckName: deck.name, codes });
   }

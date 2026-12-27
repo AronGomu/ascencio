@@ -5,41 +5,117 @@ import {
   validCanonicalSet,
   validateCommerce,
 } from "./validation.ts";
+
 const KINDS = ["sets", "economies", "boosters", "shops"] as const;
 type Kind = (typeof KINDS)[number];
 type Bundle = CommerceContent & { readonly sets?: readonly CanonicalSet[] };
+const MOD_KEYS = [
+  "id",
+  "apiVersion",
+  "baseVersion",
+  "dependencies",
+  "additions",
+  "overrides",
+] as const;
+const ADDITION_KEYS = ["kind", "value"] as const;
+const OVERRIDE_KEYS = ["kind", "targetId", "replace", "overrides"] as const;
+const EN_COLLATOR = new Intl.Collator("en");
+
 export interface CommerceReferences {
   readonly setIds: readonly string[];
   readonly commerce: CommerceContent;
 }
-function validBundle(value: Bundle, references?: CommerceReferences): boolean {
-  const { sets, ...commerce } = value;
-  if (
-    sets !== undefined &&
-    (!Array.isArray(sets) ||
-      !sets.every(validCanonicalSet) ||
-      sets.length > 10000 ||
-      sets.reduce((sum, set) => sum + set.cards.length, 0) > 1000000)
-  )
-    return false;
+
+function validateSetsAndCollectIds(
+  sets: readonly CanonicalSet[] | undefined,
+  dirtySetIds: ReadonlySet<string> | null,
+): Set<string> | null {
+  if (sets === undefined) return null;
+  if (!Array.isArray(sets) || sets.length > 10000) return null;
+  const setIds = new Set<string>();
+  let totalCards = 0;
+  for (let i = 0; i < sets.length; i++) {
+    const set = sets[i]!;
+    if (
+      (dirtySetIds === null || dirtySetIds.has(set.id)) &&
+      !validCanonicalSet(set)
+    )
+      return null;
+    if (setIds.has(set.id)) return null;
+    setIds.add(set.id);
+    totalCards += set.cards.length;
+    if (totalCards > 1000000) return null;
+  }
+  return setIds;
+}
+
+function validBundleCommerce(
+  value: Bundle,
+  setIds: Set<string> | null,
+  references?: CommerceReferences,
+): boolean {
+  const commerce = {
+    schemaVersion: value.schemaVersion,
+    economies: value.economies,
+    boosters: value.boosters,
+    shops: value.shops,
+  };
   const combined = references
     ? {
-        schemaVersion: 1,
+        schemaVersion: 1 as const,
         economies: [...references.commerce.economies, ...commerce.economies],
         boosters: [...references.commerce.boosters, ...commerce.boosters],
         shops: [...references.commerce.shops, ...commerce.shops],
       }
     : commerce;
-  return validateCommerce(
-    combined,
-    sets === undefined && references === undefined
-      ? undefined
-      : new Set([
-          ...(sets ?? []).map((s) => s.id),
-          ...(references?.setIds ?? []),
-        ]),
-  );
+  let allowedSetIds: Set<string> | undefined;
+  if (setIds !== null || references !== undefined) {
+    allowedSetIds = new Set<string>(setIds ?? []);
+    if (references !== undefined) {
+      for (let i = 0; i < references.setIds.length; i++)
+        allowedSetIds.add(references.setIds[i]!);
+    }
+  }
+  return validateCommerce(combined, allowedSetIds);
 }
+
+function cloneCanonicalSet(set: CanonicalSet): CanonicalSet {
+  const len = set.cards.length;
+  const cards = new Array<CanonicalSet["cards"][number]>(len);
+  for (let i = 0; i < len; i++) {
+    const c = set.cards[i]!;
+    cards[i] = {
+      cardCode: c.cardCode,
+      printingCode: c.printingCode,
+      rarity: c.rarity,
+      sourceRarity: c.sourceRarity,
+      sourceRarityCode: c.sourceRarityCode,
+    };
+  }
+  return {
+    id: set.id,
+    name: set.name,
+    releaseYear: set.releaseYear,
+    imageAssetPath: set.imageAssetPath,
+    cards,
+  };
+}
+
+function cloneBundle<T extends Bundle>(base: T): T {
+  const commerceClone = structuredClone({
+    schemaVersion: base.schemaVersion,
+    economies: base.economies,
+    boosters: base.boosters,
+    shops: base.shops,
+  });
+  if (base.sets === undefined) return commerceClone as T;
+  const sets = new Array<CanonicalSet>(base.sets.length);
+  for (let i = 0; i < base.sets.length; i++) {
+    sets[i] = cloneCanonicalSet(base.sets[i]!);
+  }
+  return { ...commerceClone, sets } as unknown as T;
+}
+
 export class ContentDiagnostic extends Error {
   readonly code: string;
   readonly source: string;
@@ -73,26 +149,18 @@ export function composeContent<T extends Bundle>(
   baseVersion: string,
   references?: CommerceReferences,
 ): T {
-  const { sets: baseSets } = base;
+  const baseSetIds =
+    base.sets === undefined ? null : validateSetsAndCollectIds(base.sets, null);
   if (
-    !validBundle(base, references) ||
-    (baseSets !== undefined &&
-      (!baseSets.every(validCanonicalSet) ||
-        new Set(baseSets.map((s) => s.id)).size !== baseSets.length))
+    (base.sets !== undefined && baseSetIds === null) ||
+    !validBundleCommerce(base, baseSetIds, references)
   )
     fail("CONTENT_INVALID", "base", "");
   if (rawMods.length > 256) fail("MOD_LIMIT", "mods", "");
   const mods = new Map<string, Record<string, unknown>>();
   for (const raw of rawMods) {
     if (
-      !exact(raw, [
-        "id",
-        "apiVersion",
-        "baseVersion",
-        "dependencies",
-        "additions",
-        "overrides",
-      ]) ||
+      !exact(raw, MOD_KEYS) ||
       !reference(raw.id) ||
       raw.apiVersion !== 1 ||
       raw.baseVersion !== baseVersion ||
@@ -132,7 +200,7 @@ export function composeContent<T extends Bundle>(
     ordered.push(id);
   }
   for (const id of [...mods.keys()].sort()) visit(id);
-  const candidate = structuredClone(base);
+  const candidate = cloneBundle(base);
   const entities = new Map<Kind, Map<string, Record<string, unknown>>>();
   for (const kind of KINDS)
     entities.set(
@@ -146,11 +214,12 @@ export function composeContent<T extends Bundle>(
     );
   const writes = new Map<string, string>();
   const owners = new Map<string, string>();
+  const dirtySetIds = new Set<string>();
   for (const id of ordered) {
     const mod = mods.get(id)!;
     for (const [index, addition] of (mod.additions as unknown[]).entries()) {
       if (
-        !exact(addition, ["kind", "value"]) ||
+        !exact(addition, ADDITION_KEYS) ||
         !KINDS.includes(addition.kind as Kind) ||
         typeof addition.value !== "object" ||
         addition.value === null ||
@@ -169,13 +238,14 @@ export function composeContent<T extends Bundle>(
         fail("MOD_ADDITION_INVALID", id, `/additions/${index}/kind`);
       map.set(entity.id, entity);
       owners.set(`${addition.kind}:${entity.id}`, id);
+      if (addition.kind === "sets") dirtySetIds.add(entity.id);
       for (const key of Object.keys(entity))
         writes.set(`${addition.kind}:${entity.id}:${key}`, id);
     }
     for (const [index, override] of (mod.overrides as unknown[]).entries()) {
       const pointer = `/overrides/${index}`;
       if (
-        !exact(override, ["kind", "targetId", "replace", "overrides"]) ||
+        !exact(override, OVERRIDE_KEYS) ||
         !KINDS.includes(override.kind as Kind) ||
         !reference(override.targetId) ||
         typeof override.replace !== "object" ||
@@ -215,17 +285,21 @@ export function composeContent<T extends Bundle>(
         entity[field] = structuredClone(value);
         writes.set(key, id);
       }
+      if (override.kind === "sets") dirtySetIds.add(override.targetId);
     }
   }
   for (const kind of KINDS)
     if (kind !== "sets" || base.sets !== undefined)
       (candidate as unknown as Record<string, unknown>)[kind] = [
         ...entities.get(kind)!.values(),
-      ].sort((a, b) => String(a.id).localeCompare(String(b.id), "en"));
-  const { sets } = candidate;
+      ].sort((a, b) => EN_COLLATOR.compare(String(a.id), String(b.id)));
+  const finalSetIds =
+    candidate.sets === undefined
+      ? null
+      : validateSetsAndCollectIds(candidate.sets, dirtySetIds);
   if (
-    (sets !== undefined && !sets.every(validCanonicalSet)) ||
-    !validBundle(candidate, references)
+    (candidate.sets !== undefined && finalSetIds === null) ||
+    !validBundleCommerce(candidate, finalSetIds, references)
   )
     fail("CONTENT_INVALID", ordered.at(-1) ?? "base", "");
   return candidate;

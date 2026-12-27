@@ -1,7 +1,7 @@
 import type { ChapterModule } from "../../modules/index.ts";
 import { isChapterModule, validateCommerce } from "../../modules/index.ts";
-import { cardCode } from "../../cards/index.ts";
-import type { StoryRelease, StorySet } from "./story-release.ts";
+import { cardCode, type CardCode } from "../../cards/index.ts";
+import type { StoryRarity, StoryRelease, StorySet } from "./story-release.ts";
 import { parseStoryDocument } from "./story-document.ts";
 import {
   array,
@@ -14,43 +14,57 @@ import {
   text,
   unique,
 } from "./release-value.ts";
+
+const RELEASE_KEYS = ["revision", "chapters"] as const;
+const SET_KEYS = ["id", "name", "releaseYear", "cards"] as const;
+const SET_CARD_KEYS = [
+  "code",
+  "name",
+  "rarity",
+  "printingCode",
+  "sourceRarity",
+  "sourceRarityCode",
+] as const;
+const DECK_KEYS = ["id", "name", "main", "extra", "side"] as const;
+const OPPONENT_KEYS = ["id", "name", "line", "deckId", "policyId"] as const;
+const DEFAULTS_KEYS = ["starterDeckId", "opponentId"] as const;
+const STORY_RARITIES: ReadonlySet<string> = new Set<StoryRarity>([
+  "common",
+  "rare",
+  "super-rare",
+  "ultra-rare",
+  "secret-rare",
+  "ultimate-rare",
+  "ghost-rare",
+]);
+
 function code(value: unknown) {
   return cardCode(integer(value, 1));
 }
 function set(value: unknown): StorySet {
-  const r = record(value, ["id", "name", "releaseYear", "cards"]);
-  const cards = array(r.cards, (value) => {
-    const c = record(value, [
-      "code",
-      "name",
-      "rarity",
-      "printingCode",
-      "sourceRarity",
-      "sourceRarityCode",
-    ]);
-    return {
-      code: code(c.code),
-      name: text(c.name),
-      rarity: literal(
-        c.rarity,
-        "common",
-        "rare",
-        "super-rare",
-        "ultra-rare",
-        "secret-rare",
-        "ultimate-rare",
-        "ghost-rare",
-      ),
-      printingCode: text(c.printingCode),
-      sourceRarity: text(c.sourceRarity),
-      sourceRarityCode: text(c.sourceRarityCode, 64, true),
-    };
+  const r = record(value, SET_KEYS);
+  const seen = new Set<string>();
+  const cards = array(r.cards, (item) => {
+    const c = record(item, SET_CARD_KEYS);
+    const rarity = c.rarity;
+    if (typeof rarity !== "string" || !STORY_RARITIES.has(rarity)) invalid();
+    const parsedCode = code(c.code);
+    const name = text(c.name);
+    const printingCode = text(c.printingCode);
+    const sourceRarity = text(c.sourceRarity);
+    const sourceRarityCode = text(c.sourceRarityCode, 64, true);
+    const key = `${parsedCode}:${printingCode}:${sourceRarity}:${sourceRarityCode}`;
+    if (seen.has(key)) invalid();
+    seen.add(key);
+    return Object.freeze({
+      code: parsedCode,
+      name,
+      rarity: rarity as StoryRarity,
+      printingCode,
+      sourceRarity,
+      sourceRarityCode,
+    });
   });
-  unique(
-    cards,
-    (c) =>
-      `${c.code}:${c.printingCode}:${c.sourceRarity}:${c.sourceRarityCode}`,
-  );
   if (cards.length === 0) invalid();
   return {
     id: text(r.id),
@@ -60,7 +74,7 @@ function set(value: unknown): StorySet {
   };
 }
 function chapter(value: unknown): StoryRelease["chapters"][number] {
-  const r = record(value, [
+  const keys = [
     "id",
     "document",
     "cardCodes",
@@ -68,47 +82,47 @@ function chapter(value: unknown): StoryRelease["chapters"][number] {
     "decks",
     "opponents",
     "defaults",
-    ...(typeof value === "object" && value !== null
-      ? ["commerce", "shopId"].filter((key) => Object.hasOwn(value, key))
-      : []),
-    ...(typeof value === "object" &&
-    value !== null &&
-    Object.hasOwn(value, "module")
-      ? ["module"]
-      : []),
-  ]);
+  ];
+  if (typeof value === "object" && value !== null) {
+    if (Object.hasOwn(value, "commerce")) keys.push("commerce");
+    if (Object.hasOwn(value, "shopId")) keys.push("shopId");
+    if (Object.hasOwn(value, "module")) keys.push("module");
+  }
+  const r = record(value, keys);
   if (r.module !== undefined && !isChapterModule(r.module)) invalid();
-  if (
-    r.commerce !== undefined &&
-    (!validateCommerce(r.commerce) ||
-      typeof r.shopId !== "string" ||
-      !r.commerce.shops.some((shop) => shop.id === r.shopId))
-  )
-    invalid();
+  let matchingShop:
+    | NonNullable<StoryRelease["chapters"][number]["commerce"]>["shops"][number]
+    | undefined;
+  if (r.commerce !== undefined) {
+    if (!validateCommerce(r.commerce) || typeof r.shopId !== "string")
+      invalid();
+    matchingShop = r.commerce.shops.find((shop) => shop.id === r.shopId);
+    if (matchingShop === undefined) invalid();
+  }
   if (r.shopId !== undefined && r.commerce === undefined) invalid();
   const cardCodes = array(r.cardCodes, code);
   unique(cardCodes, (c) => c);
   const sets = array(r.sets, set);
-  unique(sets, (s) => s.id);
+  const setIds = new Set<string>();
+  for (let i = 0; i < sets.length; i++) {
+    const setId = sets[i]!.id;
+    if (setIds.has(setId)) invalid();
+    setIds.add(setId);
+  }
   const commerce = r.commerce;
-  if (
-    commerce !== undefined &&
-    commerce.shops
-      .find((shop) => shop.id === r.shopId)!
-      .offers.some(
-        (offer) =>
-          !sets.some(
-            (set) =>
-              set.id ===
-              commerce.boosters.find(
-                (product) => product.id === offer.boosterId,
-              )!.setId,
-          ),
-      )
-  )
-    invalid();
-  const decks = array(r.decks, (value) => {
-    const d = record(value, ["id", "name", "main", "extra", "side"]);
+  if (commerce !== undefined && matchingShop !== undefined) {
+    const boosterSetById = new Map<string, string>();
+    for (let i = 0; i < commerce.boosters.length; i++) {
+      const product = commerce.boosters[i]!;
+      boosterSetById.set(product.id, product.setId);
+    }
+    for (let i = 0; i < matchingShop.offers.length; i++) {
+      const targetSetId = boosterSetById.get(matchingShop.offers[i]!.boosterId);
+      if (targetSetId === undefined || !setIds.has(targetSetId)) invalid();
+    }
+  }
+  const decks = array(r.decks, (item) => {
+    const d = record(item, DECK_KEYS);
     return {
       id: text(d.id),
       name: text(d.name),
@@ -118,9 +132,10 @@ function chapter(value: unknown): StoryRelease["chapters"][number] {
     };
   });
   unique(decks, (d) => d.id);
-  if (decks.some((deck) => deck.main.length < 40)) invalid();
-  const opponents = array(r.opponents, (value) => {
-    const o = record(value, ["id", "name", "line", "deckId", "policyId"]);
+  for (let i = 0; i < decks.length; i++)
+    if (decks[i]!.main.length < 40) invalid();
+  const opponents = array(r.opponents, (item) => {
+    const o = record(item, OPPONENT_KEYS);
     return {
       id: text(o.id),
       name: text(o.name),
@@ -130,7 +145,7 @@ function chapter(value: unknown): StoryRelease["chapters"][number] {
     };
   });
   unique(opponents, (o) => o.id);
-  const d = record(r.defaults, ["starterDeckId", "opponentId"]);
+  const d = record(r.defaults, DEFAULTS_KEYS);
   return {
     id: text(r.id),
     ...(r.module === undefined
@@ -154,48 +169,68 @@ function chapter(value: unknown): StoryRelease["chapters"][number] {
 }
 export function parseStoryRelease(value: unknown): StoryRelease {
   try {
-    const r = record(value, ["revision", "chapters"]);
+    const r = record(value, RELEASE_KEYS);
     const chapters = [...array(r.chapters, chapter, 99)].sort((a, b) =>
       a.id < b.id ? -1 : a.id > b.id ? 1 : 0,
     );
     unique(chapters, (c) => c.id);
     if (chapters.length === 0) invalid();
     const release = { revision: integer(r.revision, 1), chapters };
-    const cards = new Set(chapters.flatMap((c) => c.cardCodes));
-    const sets = definitions(chapters.flatMap((c) => c.sets));
-    const decks = definitions(chapters.flatMap((c) => c.decks));
-    const opponents = definitions(chapters.flatMap((c) => c.opponents));
-    for (const s of sets.values())
-      if (s.cards.some((c) => !cards.has(c.code))) invalid();
-    for (const d of decks.values())
-      if (
-        [...d.main, ...d.extra, ...d.side].some(
-          (c) => !cards.has(c as ReturnType<typeof code>),
-        )
-      )
-        invalid();
+    const cards = new Set<CardCode>();
+    const sets = new Map<string, StorySet>();
+    const decks = new Map<
+      string,
+      StoryRelease["chapters"][number]["decks"][number]
+    >();
+    const opponents = new Map<
+      string,
+      StoryRelease["chapters"][number]["opponents"][number]
+    >();
+    for (let i = 0; i < chapters.length; i++) {
+      const current = chapters[i]!;
+      for (let j = 0; j < current.cardCodes.length; j++)
+        cards.add(current.cardCodes[j]!);
+      addDefinitions(sets, current.sets);
+      addDefinitions(decks, current.decks);
+      addDefinitions(opponents, current.opponents);
+    }
+    for (const s of sets.values()) {
+      for (let i = 0; i < s.cards.length; i++) {
+        if (!cards.has(s.cards[i]!.code)) invalid();
+      }
+    }
+    for (const d of decks.values()) {
+      for (let i = 0; i < d.main.length; i++)
+        if (!cards.has(d.main[i] as CardCode)) invalid();
+      for (let i = 0; i < d.extra.length; i++)
+        if (!cards.has(d.extra[i] as CardCode)) invalid();
+      for (let i = 0; i < d.side.length; i++)
+        if (!cards.has(d.side[i] as CardCode)) invalid();
+    }
     for (const o of opponents.values()) if (!decks.has(o.deckId)) invalid();
-    for (const c of chapters)
+    for (let i = 0; i < chapters.length; i++) {
+      const c = chapters[i]!;
       if (
         !decks.has(c.defaults.starterDeckId) ||
         !opponents.has(c.defaults.opponentId)
       )
         invalid();
+    }
     return freeze(release);
   } catch {
     return invalid();
   }
 }
-function definitions<T extends { readonly id: string }>(
+function addDefinitions<T extends { readonly id: string }>(
+  found: Map<string, T>,
   items: readonly T[],
-): Map<string, T> {
-  const found = new Map<string, T>();
-  for (const item of items) {
+): void {
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i]!;
     const previous = found.get(item.id);
     if (previous && semanticJson(previous) !== semanticJson(item)) invalid();
     found.set(item.id, item);
   }
-  return found;
 }
 export function validateStoryRelease(release: StoryRelease): void {
   parseStoryRelease(release);

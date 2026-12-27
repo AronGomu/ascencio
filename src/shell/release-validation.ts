@@ -1,8 +1,4 @@
-import {
-  createCards,
-  validateCardConsistency,
-  type CardDefinition,
-} from "../cards/index.ts";
+import { createCards, type CardDefinition } from "../cards/index.ts";
 import {
   PROTOTYPE_RULESET,
   validatePublishedDecks,
@@ -14,6 +10,7 @@ import {
 } from "../story/ports/index.ts";
 import {
   validateBattleRuntime,
+  type BattleRuntimeCard,
   type BattleRuntimeInput,
 } from "../battle/ports/index.ts";
 
@@ -32,55 +29,126 @@ export interface VerifiedPublishCandidate {
   readonly validation: "passed";
 }
 
+function sameList<T>(left: readonly T[], right: readonly T[]): boolean {
+  if (left.length !== right.length) return false;
+  for (let i = 0; i < left.length; i++) {
+    if (left[i] !== right[i]) return false;
+  }
+  return true;
+}
+
+function sameCardDefinition(
+  left: CardDefinition,
+  right: CardDefinition | undefined,
+): boolean {
+  if (right === undefined) return false;
+  if (left === right) return true;
+  return (
+    left.code === right.code &&
+    left.alias === right.alias &&
+    left.type === right.type &&
+    left.level === right.level &&
+    left.attribute === right.attribute &&
+    left.race === right.race &&
+    left.attack === right.attack &&
+    left.defense === right.defense &&
+    left.lscale === right.lscale &&
+    left.rscale === right.rscale &&
+    left.linkMarker === right.linkMarker &&
+    left.scope === right.scope &&
+    left.name === right.name &&
+    left.description === right.description &&
+    left.images.full.code === right.images.full.code &&
+    left.images.full.variant === right.images.full.variant &&
+    left.images.cropped.code === right.images.cropped.code &&
+    left.images.cropped.variant === right.images.cropped.variant &&
+    sameList(left.setcodes, right.setcodes) &&
+    sameList(left.strings, right.strings)
+  );
+}
+
+function sameRuntimeCard(
+  definition: CardDefinition,
+  runtime: BattleRuntimeCard,
+): boolean {
+  return (
+    Object.keys(runtime).length === 12 &&
+    definition.code === runtime.code &&
+    definition.alias === runtime.alias &&
+    definition.type === runtime.type &&
+    definition.level === runtime.level &&
+    definition.attribute === runtime.attribute &&
+    definition.race === runtime.race &&
+    definition.attack === runtime.attack &&
+    definition.defense === runtime.defense &&
+    definition.lscale === runtime.lscale &&
+    definition.rscale === runtime.rscale &&
+    definition.linkMarker === runtime.linkMarker &&
+    sameList(definition.setcodes, runtime.setcodes)
+  );
+}
+
+function sameRuntimeText(
+  definition: CardDefinition,
+  text: BattleRuntimeInput["texts"][number],
+): boolean {
+  return (
+    Object.keys(text).length === 4 &&
+    definition.code === text.code &&
+    definition.name === text.name &&
+    definition.description === text.description &&
+    sameList(definition.strings, text.strings)
+  );
+}
+
 export function validateReleaseData(input: ReleaseValidationInput): void {
   try {
-    validateCardConsistency(input.chapterCards, input.runtimeCards);
+    const runtimeCardIndex = createCards(input.runtimeCards);
     const cards = createCards(input.chapterCards);
-    const chapterCodes = cards.all().map(({ code }) => code);
-    const storyCodes = [
-      ...new Set(
-        input.story.chapters.flatMap(({ cardCodes }) => cardCodes.map(Number)),
-      ),
-    ].sort((left, right) => left - right);
+    const chapterList = cards.all();
+    for (let i = 0; i < chapterList.length; i++) {
+      const definition = chapterList[i]!;
+      if (
+        !sameCardDefinition(definition, runtimeCardIndex.get(definition.code))
+      )
+        throw new Error("CARDS_INVALID_DEFINITION");
+    }
+    const chapterCodes = chapterList.map(({ code }) => Number(code));
+    const storyCodeSet = new Set<number>();
+    for (let i = 0; i < input.story.chapters.length; i++) {
+      const codes = input.story.chapters[i]!.cardCodes;
+      for (let j = 0; j < codes.length; j++) storyCodeSet.add(Number(codes[j]));
+    }
+    const storyCodes = [...storyCodeSet].sort((left, right) => left - right);
     const allowedCodes = input.runtime.allowedCardCodes.map(Number);
     if (
-      JSON.stringify(chapterCodes) !== JSON.stringify(storyCodes) ||
-      JSON.stringify(chapterCodes) !== JSON.stringify(allowedCodes)
+      !sameList(chapterCodes, storyCodes) ||
+      !sameList(chapterCodes, allowedCodes)
     )
       throw new Error("CARDS_INVALID_DEFINITION");
-    const runtimeCards = createCards(input.runtimeCards).all();
+    const runtimeCards = runtimeCardIndex.all();
     if (
       runtimeCards.length !== input.runtime.cards.length ||
       input.runtime.cards.length !== input.runtime.texts.length
     )
       throw new Error("CARDS_INVALID_DEFINITION");
-    const texts = new Map(input.runtime.texts.map((text) => [text.code, text]));
-    for (const runtime of input.runtime.cards) {
-      const definition = runtimeCards.find(({ code }) => code === runtime.code);
+    const texts = new Map<
+      BattleRuntimeInput["texts"][number]["code"],
+      BattleRuntimeInput["texts"][number]
+    >();
+    for (let i = 0; i < input.runtime.texts.length; i++) {
+      const entry = input.runtime.texts[i]!;
+      texts.set(entry.code, entry);
+    }
+    for (let i = 0; i < input.runtime.cards.length; i++) {
+      const runtime = input.runtime.cards[i]!;
+      const definition = runtimeCardIndex.get(runtime.code);
       const text = texts.get(runtime.code);
       if (
         definition === undefined ||
         text === undefined ||
-        JSON.stringify({
-          code: definition.code,
-          alias: definition.alias,
-          setcodes: definition.setcodes,
-          type: definition.type,
-          level: definition.level,
-          attribute: definition.attribute,
-          race: definition.race,
-          attack: definition.attack,
-          defense: definition.defense,
-          lscale: definition.lscale,
-          rscale: definition.rscale,
-          linkMarker: definition.linkMarker,
-        }) !== JSON.stringify(runtime) ||
-        JSON.stringify({
-          code: definition.code,
-          name: definition.name,
-          description: definition.description,
-          strings: definition.strings,
-        }) !== JSON.stringify(text)
+        !sameRuntimeCard(definition, runtime) ||
+        !sameRuntimeText(definition, text)
       )
         throw new Error("CARDS_INVALID_DEFINITION");
     }

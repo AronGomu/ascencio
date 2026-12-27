@@ -8,9 +8,11 @@
   import { afterUpdate, getContext, onDestroy, onMount } from "svelte";
   import type { Cards } from "../cards/index.ts";
   import type {
+    StoryDocument,
     StoryRelease,
     StoryMedia,
     StoryMediaLease,
+    StorySet,
   } from "./ports/story-release.ts";
   import { storySession } from "./ports/story-session.ts";
   import type {
@@ -80,7 +82,11 @@
     installedShopSetData,
     isSetReleased,
     resolveCardRarity,
+    shopNameByCode as resolveShopNameByCode,
+    shopProductById,
+    shopSetById,
     type ShopSetData,
+    type ShopSetEntry,
   } from "./shop/data/shop-set-data.ts";
   import { openablePicks, openBoosters } from "./shop/data/pack-generator.ts";
   import { singlePriceDp, SELL_PRICE_DP } from "./shop/data/shop-pricing.ts";
@@ -294,27 +300,41 @@
   let dirty = false;
   let inputId = 0;
   let focusedScreen: StoryScreen = state.screen;
-  let shopData: ShopSetData | null = installedShopSetData(
-    release.chapters.flatMap((chapter) => chapter.sets),
-    chapter.commerce,
-    chapter.shopId,
-  );
+  let shopData: ShopSetData | null = state.screen.startsWith("shop-")
+    ? installedShopSetData(
+        release.chapters.flatMap((chapter) => chapter.sets),
+        chapter.commerce,
+        chapter.shopId,
+      )
+    : null;
   const mediaLeases: StoryMediaLease[] = [];
   const mediaSubscriptions: (() => void)[] = [];
   const mediaAbort = new AbortController();
   let mapImageUrl: string | null = null;
   let imageError: string | null = null;
   let destroyed = false;
+  let mounted = false;
+  let mapImageRequested = false;
+  let loadedSetImagesFor: ShopSetData | null = null;
+  let setImageUrls: Readonly<Record<string, string | null>> = Object.create(
+    null,
+  ) as Record<string, string | null>;
+  let pendingSetImages: Record<string, string | null> = Object.create(
+    null,
+  ) as Record<string, string | null>;
+  let hasPendingSetImages = false;
+  let setImageFlushScheduled = false;
+  let setImageFlushFrame: number | null = null;
   let shopDataError: string | null = null;
   let shopDataLoading = false;
   /* Full views, not a name/image projection: `resolveCardRarity` infers a
-     rarity from ATK/type fields when the shop data misses a code. */
-  let cardViewByCode: ReadonlyMap<number, DeckBuilderCardView> = catalogByCode(
-    cardsDeckCatalog(cards),
-  );
-  /* Tracked as a flag rather than as `size > 0`, so a read that answered is
-     never mistaken for one still in flight and retried on every flush. */
-  let catalogReady = true;
+     rarity from ATK/type fields when the shop data misses a code. Built
+     lazily once the player enters a catalog screen, or immediately if the
+     mounted route already opens on one. */
+  let catalogReady = CATALOG_SCREENS.has(state.screen);
+  let cardViewByCode: ReadonlyMap<number, DeckBuilderCardView> = catalogReady
+    ? catalogByCode(cardsDeckCatalog(cards))
+    : new Map();
   let catalogError: string | null = null;
   let catalogLoading = false;
   let boosterDialogOpen = false;
@@ -326,17 +346,99 @@
   let playbackKey = "";
   /* Profile-wide rather than per save: skip fast-forwards what this player has
      read, including beats read in a run that was later loaded over. */
-  let readBeats: ReadonlySet<string> = new Set(initialReadLog);
+  let readBeats: ReadonlySet<string> = initialReadLog;
+
+  const EMPTY_SHOP_NAMES: ReadonlyMap<number, string> = new Map();
+
+  let cachedReleaseForSets: StoryRelease | null = null;
+  let cachedStorySetById: Readonly<Record<string, StorySet>> = Object.create(
+    null,
+  ) as Record<string, StorySet>;
+  function getStorySetById(
+    rel: StoryRelease,
+  ): Readonly<Record<string, StorySet>> {
+    if (rel === cachedReleaseForSets) return cachedStorySetById;
+    const dict = Object.create(null) as Record<string, StorySet>;
+    for (let i = 0; i < rel.chapters.length; i++) {
+      const sets = rel.chapters[i]!.sets;
+      for (let j = 0; j < sets.length; j++) {
+        const entry = sets[j]!;
+        if (dict[entry.id] === undefined) dict[entry.id] = entry;
+      }
+    }
+    cachedReleaseForSets = rel;
+    cachedStorySetById = dict;
+    return dict;
+  }
+
+  interface StoryDocumentIndex {
+    readonly beatById: Readonly<Record<string, StoryDocument["beats"][number]>>;
+    readonly chainNodeByBeatId: Readonly<
+      Record<string, NonNullable<StoryDocument["chain"]>["nodes"][number]>
+    >;
+  }
+  function indexStoryDocument(doc: StoryDocument): StoryDocumentIndex {
+    const beatById = Object.create(null) as Record<
+      string,
+      StoryDocument["beats"][number]
+    >;
+    for (let i = 0; i < doc.beats.length; i++) {
+      const entry = doc.beats[i]!;
+      if (beatById[entry.id] === undefined) beatById[entry.id] = entry;
+    }
+    const chainNodeByBeatId = Object.create(null) as Record<
+      string,
+      NonNullable<StoryDocument["chain"]>["nodes"][number]
+    >;
+    if (doc.chain !== undefined) {
+      for (let i = 0; i < doc.chain.nodes.length; i++) {
+        const node = doc.chain.nodes[i]!;
+        if (chainNodeByBeatId[node.beatId] === undefined)
+          chainNodeByBeatId[node.beatId] = node;
+      }
+    }
+    return { beatById, chainNodeByBeatId };
+  }
+
+  function makeSetImageUrlLookup(
+    urls: Readonly<Record<string, string | null>>,
+  ): (entry: ShopSetEntry) => string | null {
+    return (entry) => {
+      const resolved = urls[entry.id];
+      return resolved !== undefined ? resolved : (entry.imageUrl ?? null);
+    };
+  }
+
+  function buildShopBrowseSets(
+    data: ShopSetData,
+    currentBinding: StoryBinding,
+  ): readonly ShopSetEntry[] {
+    const progress = campaignProgress(currentBinding);
+    return data.sets.map((set) => ({
+      ...set,
+      released: isSetReleased(data, set.id, progress),
+    }));
+  }
 
   onDestroy(() => {
     destroyed = true;
     stopPlaybackTimer();
+    if (
+      setImageFlushFrame !== null &&
+      typeof globalThis.cancelAnimationFrame === "function"
+    ) {
+      globalThis.cancelAnimationFrame(setImageFlushFrame);
+      setImageFlushFrame = null;
+    }
+    pendingSetImages = Object.create(null) as Record<string, string | null>;
+    hasPendingSetImages = false;
     mediaAbort.abort();
     mediaSubscriptions.forEach((unsubscribe) => unsubscribe());
     mediaLeases.forEach((lease) => lease.release());
   });
 
   onMount(() => {
+    mounted = true;
     if (resumeState !== null || resolution !== null) onhandled();
     /* Fresh entry already holds current package defaults and starter grant.
        Reading old slots here would couple New Game to Continue before player
@@ -350,9 +452,7 @@
           storageOperationError = errorMessage(error);
           if (entryIntent === "continue") onmainmenu();
         });
-    void loadImages().catch(() => {
-      imageError = "Installed card images could not be read.";
-    });
+    ensureScreenMedia();
   });
 
   /** Applies shell menu intent after save hydration. */
@@ -450,6 +550,7 @@
       catalogError === null
     )
       loadCatalog();
+    ensureScreenMedia();
   });
 
   afterUpdate(() => {
@@ -468,14 +569,38 @@
   });
 
   $: inShop = state.screen.startsWith("shop-");
+  $: if (
+    inShop &&
+    shopData === null &&
+    !shopDataLoading &&
+    shopDataError === null
+  ) {
+    void loadShopData();
+  }
+  $: if (
+    CATALOG_SCREENS.has(state.screen) &&
+    !catalogReady &&
+    !catalogLoading &&
+    catalogError === null
+  ) {
+    loadCatalog();
+  }
+  $: needsShopNames =
+    state.screen === "shop-sell" ||
+    state.screen === "shop-opening" ||
+    state.screen === "shop-results";
+  $: shopNameByCode = needsShopNames
+    ? resolveShopNameByCode(shopData)
+    : EMPTY_SHOP_NAMES;
   /* Null until both card sources are in hand: rarity decides what a card
      sells for, and resolving it without the shop data degrades every unknown
      card to `common` — as does resolving it without the catalog, which is
      what `resolveCardRarity` infers a rarity from for a code no set sells. A
      sale is irreversible, so the screen waits rather than pays the floor
-     price for a ghost rare. */
+     price for a ghost rare. Gated to `shop-sell` so unrelated screens do not
+     rebuild 14.8k collection rows on every dialogue click. */
   $: sellableCards =
-    shopData === null || !catalogReady
+    state.screen !== "shop-sell" || shopData === null || !catalogReady
       ? null
       : Object.entries(state.collection).map(([codeKey, owned]) => {
           const code = Number(codeKey);
@@ -488,54 +613,67 @@
             rarity: resolveCardRarity(code, shopData, view),
           };
         });
-  $: boosterTotal = Object.values(state.boosters).reduce((a, b) => a + b, 0);
-  $: shopNameByCode = new Map(
-    (shopData?.sets ?? []).flatMap((s) =>
-      s.cards.map((c) => [c.code, c.name] as const),
-    ),
-  );
-  $: openedCardViews = (state.openedCards ?? []).map(({ code, rarity }) => ({
-    code,
-    rarity,
-    name:
-      shopNameByCode.get(code) ?? cardViewByCode.get(code)?.name ?? `#${code}`,
-    imageUrl: cardViewByCode.get(code)?.imageUrl ?? null,
-    /* The whole catalog card, for the reveal screen's zoom: name and art are
-       enough to draw a tile, not to read out an effect. Null until the catalog
-       lands, which the zoom reads as "nothing to magnify yet". */
-    view: cardViewByCode.get(code) ?? null,
-  }));
-  $: shopSet = shopData?.sets.find(({ id }) => id === state.shopSetId) ?? null;
+  $: boosterTotal = inShop
+    ? Object.values(state.boosters).reduce((a, b) => a + b, 0)
+    : 0;
+  $: openedCardViews =
+    state.screen === "shop-opening" || state.screen === "shop-results"
+      ? (state.openedCards ?? []).map(({ code, rarity }) => {
+          const view = cardViewByCode.get(code) ?? null;
+          return {
+            code,
+            rarity,
+            name: shopNameByCode.get(code) ?? view?.name ?? `#${code}`,
+            imageUrl: view?.imageUrl ?? null,
+            /* The whole catalog card, for the reveal screen's zoom: name and art are
+               enough to draw a tile, not to read out an effect. Null until the catalog
+               lands, which the zoom reads as "nothing to magnify yet". */
+            view,
+          };
+        })
+      : [];
+  $: shopBrowseSets =
+    state.screen === "shop-browse" && shopData !== null
+      ? buildShopBrowseSets(shopData, binding)
+      : null;
+  $: shopSetImageUrlFor = makeSetImageUrlLookup(setImageUrls);
+  $: shopSet =
+    state.screen === "shop-cards"
+      ? (shopSetById(shopData, state.shopSetId) ?? null)
+      : null;
   $: shopSetName = shopSet?.name ?? "";
   $: shopPrintings =
-    release.chapters
-      .flatMap((chapter) => chapter.sets)
-      .find(({ id }) => id === state.shopSetId)?.cards ?? [];
-  $: shopCards = shopPrintings.map((card) => {
-    /* The set data lists what is for sale; what a card does comes from the
-       catalog, which this screen already waits on for the art. Both are
-       absent for the frame before it lands, and the shared preview panel
-       renders a name with no text rather than a claim about the card. */
-    const view = cardViewByCode.get(card.code);
-    return {
-      key: JSON.stringify([
-        card.code,
-        card.printingCode,
-        card.sourceRarity,
-        card.sourceRarityCode,
-      ]),
-      code: card.code,
-      name: card.name,
-      description: view?.description ?? "",
-      imageUrl: view?.imageUrl ?? null,
-      rarity: card.rarity,
-      priceDp:
-        shopData?.economy === undefined
-          ? singlePriceDp(card.rarity)
-          : shopData.economy.sellPrices[card.rarity] *
-            shopData.economy.singlesMultiplier,
-    };
-  });
+    state.screen === "shop-cards" && state.shopSetId !== null
+      ? (getStorySetById(release)[state.shopSetId]?.cards ?? [])
+      : [];
+  $: shopCards =
+    state.screen === "shop-cards"
+      ? shopPrintings.map((card) => {
+          /* The set data lists what is for sale; what a card does comes from the
+             catalog, which this screen already waits on for the art. Both are
+             absent for the frame before it lands, and the shared preview panel
+             renders a name with no text rather than a claim about the card. */
+          const view = cardViewByCode.get(card.code);
+          return {
+            key: JSON.stringify([
+              card.code,
+              card.printingCode,
+              card.sourceRarity,
+              card.sourceRarityCode,
+            ]),
+            code: card.code,
+            name: card.name,
+            description: view?.description ?? "",
+            imageUrl: view?.imageUrl ?? null,
+            rarity: card.rarity,
+            priceDp:
+              shopData?.economy === undefined
+                ? singlePriceDp(card.rarity)
+                : shopData.economy.sellPrices[card.rarity] *
+                  shopData.economy.singlesMultiplier,
+          };
+        })
+      : [];
   /* Null until the catalog lands, which the briefing renders as "still
      checking" rather than as a refusal: an empty catalog calls every card
      missing, so a verdict reached from one would lock the save out of every
@@ -552,26 +690,32 @@
     state.encounterId === null
       ? "the duel"
       : ENCOUNTER_LABELS[state.encounterId];
+  $: documentIndex = indexStoryDocument(document);
   $: beat =
     document.beats[Math.min(state.narrativeIndex, document.beats.length - 1)]!;
+  $: chainNode = documentIndex.chainNodeByBeatId[beat.id];
   $: activeChoices = document.chain
-    ? document.choices.filter((c) =>
-        document
-          .chain!.nodes.find((n) => n.beatId === beat.id)
-          ?.choices.some((choice) => choice.id === c.id),
-      )
+    ? chainNode === undefined || chainNode.choices.length === 0
+      ? []
+      : document.choices.filter((c) =>
+          chainNode.choices.some((choice) => choice.id === c.id),
+        )
     : beat.id === chapterModule.choiceBeatId && state.choice === null
       ? document.choices
       : [];
-  $: chainNode = document.chain?.nodes.find((node) => node.beatId === beat.id);
-  $: historyEntries = (
-    document.chain
-      ? (state.visitedBeatIds ?? [beat.id]).flatMap((id) => {
-          const visited = document.beats.find((entry) => entry.id === id);
-          return visited ? [visited] : [];
-        })
-      : document.beats.slice(0, state.narrativeIndex + 1)
-  ).map(({ speaker, text }) => ({ speaker, text }));
+  $: historyEntries =
+    overlay !== "history"
+      ? []
+      : document.chain
+        ? (state.visitedBeatIds ?? [beat.id]).flatMap((id) => {
+            const visited = documentIndex.beatById[id];
+            return visited
+              ? [{ speaker: visited.speaker, text: visited.text }]
+              : [];
+          })
+        : document.beats
+            .slice(0, state.narrativeIndex + 1)
+            .map(({ speaker, text }) => ({ speaker, text }));
   /* Playback is driven from here rather than from a reactive statement: it
      schedules an advance, and an advance is what re-runs it. The key makes
      that loop terminate at one timer per beat — an update that changes
@@ -668,58 +812,111 @@
     );
   }
 
-  async function loadImages(): Promise<void> {
+  function retainLease(
+    lease: StoryMediaLease | null,
+    changed: (url: string) => void,
+  ): string | null {
+    if (lease === null) return null;
+    if (destroyed) {
+      lease.release();
+      return null;
+    }
+    mediaLeases.push(lease);
+    const unsubscribe = lease.subscribe?.((url) => {
+      if (!destroyed) changed(url);
+    });
+    if (unsubscribe) mediaSubscriptions.push(unsubscribe);
+    return lease.url || null;
+  }
+
+  function flushSetImages(): void {
+    setImageFlushScheduled = false;
+    setImageFlushFrame = null;
+    if (destroyed || !hasPendingSetImages) return;
+    const next = Object.assign(
+      Object.create(null) as Record<string, string | null>,
+      setImageUrls,
+      pendingSetImages,
+    );
+    pendingSetImages = Object.create(null) as Record<string, string | null>;
+    hasPendingSetImages = false;
+    setImageUrls = next;
+  }
+
+  function scheduleSetImageUpdate(setId: string, url: string | null): void {
+    if (destroyed) return;
+    const pending = pendingSetImages[setId];
+    if (pending !== undefined) {
+      if (pending === url) return;
+    } else if (setImageUrls[setId] === url) {
+      return;
+    }
+    pendingSetImages[setId] = url;
+    hasPendingSetImages = true;
+    if (setImageFlushScheduled) return;
+    setImageFlushScheduled = true;
+    if (typeof globalThis.requestAnimationFrame === "function") {
+      setImageFlushFrame = globalThis.requestAnimationFrame(flushSetImages);
+    } else {
+      queueMicrotask(flushSetImages);
+    }
+  }
+
+  function ensureScreenMedia(): void {
+    if (!mounted || destroyed || media === null) return;
+    if (state.screen === "map" && !mapImageRequested) {
+      mapImageRequested = true;
+      void loadMapImage();
+    }
+    if (
+      state.screen === "shop-browse" &&
+      shopData !== null &&
+      loadedSetImagesFor !== shopData
+    ) {
+      loadedSetImagesFor = shopData;
+      void loadSetImages(shopData);
+    }
+  }
+
+  async function loadMapImage(): Promise<void> {
     if (media === null) return;
-    const retain = (
-      lease: StoryMediaLease | null,
-      changed: (url: string) => void,
-    ): string | null => {
-      if (lease === null) return null;
-      if (destroyed) {
-        lease.release();
-        return null;
-      }
-      mediaLeases.push(lease);
-      const unsubscribe = lease.subscribe?.((url) => {
-        if (!destroyed) changed(url);
-      });
-      if (unsubscribe) mediaSubscriptions.push(unsubscribe);
-      return lease.url || null;
-    };
-    mapImageUrl = retain(
-      await media.acquireMap(chapter.id, mediaAbort.signal),
-      (url) => {
-        mapImageUrl = url || null;
-      },
-    );
-    const data = installedShopSetData(
-      release.chapters.flatMap((chapter) => chapter.sets),
-      chapter.commerce,
-      chapter.shopId,
-    );
-    const sets = await Promise.all(
-      data.sets.map(async (set) => ({
-        ...set,
-        imageUrl: retain(
-          await media!.acquireSetImage(
-            set.sourceSetId ?? set.id,
+    try {
+      mapImageUrl = retainLease(
+        await media.acquireMap(chapter.id, mediaAbort.signal),
+        (url) => {
+          mapImageUrl = url || null;
+        },
+      );
+    } catch {
+      if (!destroyed) imageError = "Installed card images could not be read.";
+    }
+  }
+
+  async function loadSetImages(data: ShopSetData): Promise<void> {
+    if (media === null || data.sets.length === 0) return;
+    const sets = data.sets;
+    let nextIndex = 0;
+    const concurrency = Math.min(32, sets.length);
+    const worker = async (): Promise<void> => {
+      while (!destroyed && !mediaAbort.signal.aborted) {
+        const index = nextIndex++;
+        if (index >= sets.length) return;
+        const entry = sets[index]!;
+        try {
+          const lease = await media.acquireSetImage(
+            entry.sourceSetId ?? entry.id,
             mediaAbort.signal,
-          ),
-          (url) => {
-            if (shopData)
-              shopData = {
-                ...shopData,
-                sets: shopData.sets.map((item) =>
-                  item.id === set.id
-                    ? { ...item, imageUrl: url || null }
-                    : item,
-                ),
-              };
-          },
-        ),
-      })),
-    );
-    if (!destroyed) shopData = { ...data, sets };
+          );
+          const url = retainLease(lease, (updated) => {
+            scheduleSetImageUpdate(entry.id, updated || null);
+          });
+          if (url !== null) scheduleSetImageUpdate(entry.id, url);
+        } catch {
+          // Optional set art: failed or dropped loads fall back to typographic tiles.
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: concurrency }, worker));
   }
 
   /**
@@ -768,7 +965,7 @@
       picks: openable,
       mode,
       cards: openBoosters(openable, contents, Math.random, (id) =>
-        data.products?.find((product) => product.id === id),
+        shopProductById(data, id),
       ),
     });
   }
@@ -1251,9 +1448,7 @@
       />
     {:else if state.screen === "narrative"}
       {#key beat.id}
-        {@const eventMedia = document.chain?.nodes.find(
-          (n) => n.beatId === beat.id,
-        )?.media}
+        {@const eventMedia = chainNode?.media}
         {#if eventMedia}{#await import("./components/StoryEventMedia.svelte") then module}<svelte:component
               this={module.default}
               event={eventMedia}
@@ -1385,14 +1580,8 @@
         {:else if state.screen === "shop-browse"}
           <svelte:component
             this={shop.ShopBrowseScreen}
-            sets={shopData?.sets.map((set) => ({
-              ...set,
-              released: isSetReleased(
-                shopData,
-                set.id,
-                campaignProgress(binding),
-              ),
-            })) ?? null}
+            sets={shopBrowseSets}
+            imageUrlFor={shopSetImageUrlFor}
             error={shopDataError}
             dp={state.dp}
             onbuy={(setId, count) =>
@@ -1577,8 +1766,8 @@
         this={shop.BoosterInventoryDialog}
         boosters={state.boosters}
         setNameOf={(id) =>
-          shopData!.products?.find((product) => product.id === id)?.name ??
-          shopData!.sets.find((s) => s.id === id)?.name ??
+          shopProductById(shopData, id)?.name ??
+          shopSetById(shopData, id)?.name ??
           id}
         onopen={(picks) => openPicks(picks, "sequential")}
         onopenall={(picks) => openPicks(picks, "all")}

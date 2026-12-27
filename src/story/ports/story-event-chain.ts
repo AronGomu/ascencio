@@ -24,6 +24,12 @@ export interface StoryEventChain {
     };
   }[];
 }
+const CHAIN_KEYS = ["schemaVersion", "entryBeatId", "nodes"] as const;
+const NODE_KEYS = ["beatId", "next", "choices"] as const;
+const NODE_MEDIA_KEYS = ["beatId", "next", "choices", "media"] as const;
+const CHOICE_KEYS = ["id", "target"] as const;
+const MEDIA_KEYS = ["kind", "logicalId", "timeoutMs"] as const;
+
 function invalidChain(pointer: string): never {
   const error = new Error(`STORY_CHAIN_INVALID: ${pointer}`);
   Object.assign(error, { pointer });
@@ -34,31 +40,25 @@ export function parseStoryEventChain(
   beats: readonly string[],
   choices: readonly string[],
 ): StoryEventChain {
-  const chain = record(value, ["schemaVersion", "entryBeatId", "nodes"]);
+  const chain = record(value, CHAIN_KEYS);
   const nodes = array(
     chain.nodes,
-    (value) => {
-      const keys = [
-        "beatId",
-        "next",
-        "choices",
-        ...(value && typeof value === "object" && "media" in value
-          ? ["media"]
-          : []),
-      ];
-      const node = record(value, keys);
+    (item) => {
+      const hasMedia =
+        item !== null && typeof item === "object" && "media" in item;
+      const node = record(item, hasMedia ? NODE_MEDIA_KEYS : NODE_KEYS);
       const selected = array(
         node.choices,
-        (value) => {
-          const choice = record(value, ["id", "target"]);
+        (choiceItem) => {
+          const choice = record(choiceItem, CHOICE_KEYS);
           return { id: text(choice.id, 256), target: text(choice.target, 256) };
         },
         32,
       );
-      unique(selected, (c) => c.id);
+      if (selected.length > 1) unique(selected, (c) => c.id);
       let media: StoryEventChain["nodes"][number]["media"];
       if (node.media !== undefined) {
-        const m = record(node.media, ["kind", "logicalId", "timeoutMs"]);
+        const m = record(node.media, MEDIA_KEYS);
         media = {
           kind: literal(m.kind, "image", "audio", "video"),
           logicalId: text(m.logicalId, 1024),
@@ -74,34 +74,51 @@ export function parseStoryEventChain(
     },
     10_000,
   );
-  unique(nodes, (node) => node.beatId);
+  const byId = new Map<string, StoryEventChain["nodes"][number]>();
+  for (let i = 0; i < nodes.length; i++) {
+    const node = nodes[i]!;
+    if (byId.has(node.beatId)) unique(nodes, (entry) => entry.beatId);
+    byId.set(node.beatId, node);
+  }
   const entryBeatId = text(chain.entryBeatId, 256);
-  const byId = new Map(nodes.map((node) => [node.beatId, node]));
   if (!byId.has(entryBeatId)) invalidChain("/chain/entryBeatId");
+  const beatSet = new Set(beats);
+  const choiceSet = new Set(choices);
   const reverse = new Map<string, string[]>();
   const terminals: string[] = [];
-  for (const [index, node] of nodes.entries()) {
-    if (
-      !beats.includes(node.beatId) ||
-      (node.next !== null && node.choices.length)
-    )
+  for (let index = 0; index < nodes.length; index++) {
+    const node = nodes[index]!;
+    const hasChoices = node.choices.length > 0;
+    if (!beatSet.has(node.beatId) || (node.next !== null && hasChoices))
       invalidChain(`/chain/nodes/${index}/beatId`);
-    const targets = [
-      ...(node.next ? [node.next] : []),
-      ...node.choices.map((c, choiceIndex) => {
-        if (!choices.includes(c.id))
+    if (node.next !== null) {
+      if (!byId.has(node.next)) invalidChain(`/chain/nodes/${index}/next`);
+      let predecessors = reverse.get(node.next);
+      if (predecessors === undefined) {
+        predecessors = [];
+        reverse.set(node.next, predecessors);
+      }
+      predecessors.push(node.beatId);
+    } else if (hasChoices) {
+      for (
+        let choiceIndex = 0;
+        choiceIndex < node.choices.length;
+        choiceIndex++
+      ) {
+        const c = node.choices[choiceIndex]!;
+        if (!choiceSet.has(c.id))
           invalidChain(`/chain/nodes/${index}/choices/${choiceIndex}/id`);
         if (!byId.has(c.target))
           invalidChain(`/chain/nodes/${index}/choices/${choiceIndex}/target`);
-        return c.target;
-      }),
-    ];
-    if (!targets.length) terminals.push(node.beatId);
-    for (const target of targets) {
-      if (!byId.has(target)) invalidChain(`/chain/nodes/${index}/next`);
-      const predecessors = reverse.get(target) ?? [];
-      predecessors.push(node.beatId);
-      reverse.set(target, predecessors);
+        let predecessors = reverse.get(c.target);
+        if (predecessors === undefined) {
+          predecessors = [];
+          reverse.set(c.target, predecessors);
+        }
+        predecessors.push(node.beatId);
+      }
+    } else {
+      terminals.push(node.beatId);
     }
   }
   const reachable = new Set<string>(),
@@ -111,15 +128,20 @@ export function parseStoryEventChain(
     if (reachable.has(id)) continue;
     reachable.add(id);
     const node = byId.get(id)!;
-    if (node.next) pending.push(node.next);
-    pending.push(...node.choices.map((c) => c.target));
+    if (node.next !== null) pending.push(node.next);
+    for (let j = 0; j < node.choices.length; j++)
+      pending.push(node.choices[j]!.target);
   }
   const completing = new Set<string>();
   for (let i = 0; i < terminals.length; i++) {
     const id = terminals[i]!;
     if (completing.has(id)) continue;
     completing.add(id);
-    terminals.push(...(reverse.get(id) ?? []));
+    const predecessors = reverse.get(id);
+    if (predecessors !== undefined) {
+      for (let j = 0; j < predecessors.length; j++)
+        terminals.push(predecessors[j]!);
+    }
   }
   if (reachable.size !== nodes.length || completing.size !== nodes.length)
     invalidChain("/chain/nodes");

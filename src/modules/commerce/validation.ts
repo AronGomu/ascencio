@@ -4,29 +4,95 @@ import {
   type CommerceContent,
   type CanonicalSet,
 } from "./content.ts";
+
+const REFERENCE_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+const SET_IMAGE_PATH_PATTERN = /^sets\/[A-Za-z0-9_-]+\.(jpg|png|webp|svg)$/;
+const CANONICAL_SET_KEYS = [
+  "id",
+  "name",
+  "releaseYear",
+  "imageAssetPath",
+  "cards",
+] as const;
+const CANONICAL_CARD_KEYS = [
+  "cardCode",
+  "printingCode",
+  "rarity",
+  "sourceRarity",
+  "sourceRarityCode",
+] as const;
+const COMMERCE_KEYS = [
+  "schemaVersion",
+  "economies",
+  "boosters",
+  "shops",
+] as const;
+const ECONOMY_KEYS = [
+  "id",
+  "sellPrices",
+  "singlesMultiplier",
+  "maxPackResale",
+] as const;
+const BOOSTER_KEYS = ["id", "name", "setId", "replacement", "slots"] as const;
+const SLOT_KEYS = ["count", "rarities", "fallback"] as const;
+const WEIGHTED_RARITY_KEYS = ["rarity", "weight"] as const;
+const SHOP_KEYS = ["id", "economyId", "offers", "singles"] as const;
+const OFFER_KEYS = [
+  "boosterId",
+  "priceDp",
+  "enabled",
+  "requiresProgress",
+] as const;
+const COMMERCE_RARITY_BIT = new Map<unknown, number>(
+  COMMERCE_RARITIES.map((rarity, index) => [rarity, 1 << index]),
+);
+
 export function exact(
   value: unknown,
   keys: readonly string[],
 ): value is Record<string, unknown> {
-  return (
-    typeof value === "object" &&
-    value !== null &&
-    !Array.isArray(value) &&
-    Object.keys(value).sort().join() === [...keys].sort().join()
-  );
+  if (typeof value !== "object" || value === null || Array.isArray(value))
+    return false;
+  const own = Object.keys(value);
+  const len = keys.length;
+  if (own.length !== len) return false;
+  let inOrder = true;
+  for (let i = 0; i < len; i++) {
+    if (own[i] !== keys[i]) {
+      inOrder = false;
+      break;
+    }
+  }
+  if (inOrder) return true;
+  if (len <= 8) {
+    for (let i = 0; i < len; i++) {
+      if (!keys.includes(own[i]!)) return false;
+    }
+    return true;
+  }
+  const keySet = new Set(keys);
+  for (let i = 0; i < len; i++) {
+    if (!keySet.has(own[i]!)) return false;
+  }
+  return true;
 }
 export function reference(value: unknown): value is string {
-  return (
-    typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(value)
-  );
+  return typeof value === "string" && REFERENCE_PATTERN.test(value);
 }
 function text(value: unknown, empty = false): value is string {
-  return (
-    typeof value === "string" &&
-    (empty || value.trim().length > 0) &&
-    value.length <= 512 &&
-    ![...value].some((character) => character.charCodeAt(0) < 32)
-  );
+  if (typeof value !== "string") return false;
+  const len = value.length;
+  if (len > 512) return false;
+  if (!empty) {
+    if (len === 0) return false;
+    const first = value.charCodeAt(0);
+    if ((first <= 32 || first >= 127) && value.trim().length === 0)
+      return false;
+  }
+  for (let i = 0; i < len; i++) {
+    if (value.charCodeAt(i) < 32) return false;
+  }
+  return true;
 }
 export function integer(
   value: unknown,
@@ -41,52 +107,50 @@ export function integer(
   );
 }
 function list(value: unknown, max = 10000): value is unknown[] {
-  return (
-    Array.isArray(value) &&
-    value.length <= max &&
-    Object.keys(value).length === value.length
-  );
+  if (!Array.isArray(value) || value.length > max) return false;
+  for (let i = 0; i < value.length; i++) {
+    if (!(i in value)) return false;
+  }
+  return true;
 }
-function unique(values: readonly unknown[]): boolean {
-  return new Set(values).size === values.length;
+function uniqueIds(items: readonly { readonly id: string }[]): boolean {
+  const seen = new Set<string>();
+  for (let i = 0; i < items.length; i++) {
+    const id = items[i]!.id;
+    if (seen.has(id)) return false;
+    seen.add(id);
+  }
+  return true;
 }
 export function validCanonicalSet(value: unknown): value is CanonicalSet {
   if (
-    !exact(value, ["id", "name", "releaseYear", "imageAssetPath", "cards"]) ||
+    !exact(value, CANONICAL_SET_KEYS) ||
     !reference(value.id) ||
     !text(value.name) ||
     !(value.releaseYear === null || integer(value.releaseYear, 1, 9999)) ||
     !(
       value.imageAssetPath === null ||
       (typeof value.imageAssetPath === "string" &&
-        /^sets\/[A-Za-z0-9_-]+\.(jpg|png|webp|svg)$/.test(value.imageAssetPath))
+        SET_IMAGE_PATH_PATTERN.test(value.imageAssetPath))
     ) ||
     !list(value.cards, 100000)
   )
     return false;
+  const cards = value.cards;
   const seen = new Set<string>();
-  for (const card of value.cards) {
+  for (let i = 0; i < cards.length; i++) {
+    const card = cards[i];
     if (
-      !exact(card, [
-        "cardCode",
-        "printingCode",
-        "rarity",
-        "sourceRarity",
-        "sourceRarityCode",
-      ]) ||
+      !exact(card, CANONICAL_CARD_KEYS) ||
       !integer(card.cardCode, 1, 4294967295) ||
       !text(card.printingCode) ||
-      !COMMERCE_RARITIES.includes(card.rarity as never) ||
+      !COMMERCE_RARITY_BIT.has(card.rarity) ||
       !text(card.sourceRarity) ||
       !text(card.sourceRarityCode, true)
     )
       return false;
-    const key = JSON.stringify([
-      card.cardCode,
-      card.printingCode,
-      card.sourceRarity,
-      card.sourceRarityCode,
-    ]);
+    // `text()` rejects all code units < 32, so `\0` cannot occur in any field.
+    const key = `${card.cardCode}\0${card.printingCode}\0${card.sourceRarity}\0${card.sourceRarityCode}`;
     if (seen.has(key)) return false;
     seen.add(key);
   }
@@ -99,32 +163,36 @@ export function validateCommerce(
   references = true,
 ): value is CommerceContent {
   if (
-    !exact(value, ["schemaVersion", "economies", "boosters", "shops"]) ||
+    !exact(value, COMMERCE_KEYS) ||
     value.schemaVersion !== 1 ||
     !list(value.economies) ||
     !list(value.boosters) ||
     !list(value.shops)
   )
     return false;
-  for (const economy of value.economies) {
+  const economyIds = new Set<string>();
+  for (let i = 0; i < value.economies.length; i++) {
+    const economy = value.economies[i];
     if (
-      !exact(economy, [
-        "id",
-        "sellPrices",
-        "singlesMultiplier",
-        "maxPackResale",
-      ]) ||
+      !exact(economy, ECONOMY_KEYS) ||
       !reference(economy.id) ||
       !exact(economy.sellPrices, COMMERCE_RARITIES) ||
-      !Object.values(economy.sellPrices).every((v) => integer(v)) ||
       !integer(economy.singlesMultiplier, 1, 1000) ||
       !integer(economy.maxPackResale)
     )
       return false;
+    const sellPrices = economy.sellPrices;
+    for (let r = 0; r < COMMERCE_RARITIES.length; r++) {
+      if (!integer(sellPrices[COMMERCE_RARITIES[r]!])) return false;
+    }
+    if (economyIds.has(economy.id)) return false;
+    economyIds.add(economy.id);
   }
-  for (const booster of value.boosters) {
+  const boosterIds = new Set<string>();
+  for (let i = 0; i < value.boosters.length; i++) {
+    const booster = value.boosters[i];
     if (
-      !exact(booster, ["id", "name", "setId", "replacement", "slots"]) ||
+      !exact(booster, BOOSTER_KEYS) ||
       !reference(booster.id) ||
       !text(booster.name) ||
       !reference(booster.setId) ||
@@ -135,84 +203,99 @@ export function validateCommerce(
     )
       return false;
     let count = 0;
-    for (const slot of booster.slots) {
+    for (let s = 0; s < booster.slots.length; s++) {
+      const slot = booster.slots[s];
       if (
-        !exact(slot, ["count", "rarities", "fallback"]) ||
+        !exact(slot, SLOT_KEYS) ||
         !integer(slot.count, 1, 100) ||
         slot.fallback !== "all" ||
         !list(slot.rarities, 7) ||
         !slot.rarities.length
       )
         return false;
-      const rarities: unknown[] = [];
-      for (const weighted of slot.rarities) {
+      let rarityMask = 0;
+      for (let r = 0; r < slot.rarities.length; r++) {
+        const weighted = slot.rarities[r];
+        if (!exact(weighted, WEIGHTED_RARITY_KEYS)) return false;
+        const bit = COMMERCE_RARITY_BIT.get(weighted.rarity);
         if (
-          !exact(weighted, ["rarity", "weight"]) ||
-          !COMMERCE_RARITIES.includes(weighted.rarity as never) ||
+          bit === undefined ||
+          (rarityMask & bit) !== 0 ||
           !integer(weighted.weight, 1, 1000000)
         )
           return false;
-        rarities.push(weighted.rarity);
+        rarityMask |= bit;
       }
-      if (!unique(rarities)) return false;
       count += slot.count;
     }
     if (count > 100) return false;
+    if (boosterIds.has(booster.id)) return false;
+    boosterIds.add(booster.id);
   }
-  for (const shop of value.shops) {
+  const shopIds = new Set<string>();
+  for (let i = 0; i < value.shops.length; i++) {
+    const shop = value.shops[i];
     if (
-      !exact(shop, ["id", "economyId", "offers", "singles"]) ||
+      !exact(shop, SHOP_KEYS) ||
       !reference(shop.id) ||
       !reference(shop.economyId) ||
       typeof shop.singles !== "boolean" ||
       !list(shop.offers)
     )
       return false;
-    const ids: unknown[] = [];
-    for (const offer of shop.offers) {
+    const offerBoosterIds = new Set<string>();
+    for (let o = 0; o < shop.offers.length; o++) {
+      const offer = shop.offers[o];
       if (
-        !exact(offer, [
-          "boosterId",
-          "priceDp",
-          "enabled",
-          "requiresProgress",
-        ]) ||
+        !exact(offer, OFFER_KEYS) ||
         !reference(offer.boosterId) ||
         !integer(offer.priceDp) ||
         typeof offer.enabled !== "boolean" ||
         !validRequirements(offer.requiresProgress)
       )
         return false;
-      ids.push(offer.boosterId);
+      if (offerBoosterIds.has(offer.boosterId)) return false;
+      offerBoosterIds.add(offer.boosterId);
     }
-    if (!unique(ids)) return false;
+    if (shopIds.has(shop.id)) return false;
+    shopIds.add(shop.id);
   }
+  if (!references) return true;
   const content = value as unknown as CommerceContent;
-  for (const kind of ["economies", "boosters", "shops"] as const)
-    if (!unique(content[kind].map((v) => v.id))) return false;
-  return (
-    !references ||
-    content.shops.every(
-      (shop) =>
-        content.economies.some((e) => e.id === shop.economyId) &&
-        shop.offers.every((offer) =>
-          content.boosters.some((b) => b.id === offer.boosterId),
-        ),
-    )
-  );
+  for (let i = 0; i < content.shops.length; i++) {
+    const shop = content.shops[i]!;
+    if (!economyIds.has(shop.economyId)) return false;
+    for (let o = 0; o < shop.offers.length; o++) {
+      if (!boosterIds.has(shop.offers[o]!.boosterId)) return false;
+    }
+  }
+  return true;
 }
 export function mergeCommerce(
   values: readonly CommerceContent[],
 ): CommerceContent {
+  const economies: CommerceContent["economies"][number][] = [];
+  const boosters: CommerceContent["boosters"][number][] = [];
+  const shops: CommerceContent["shops"][number][] = [];
+  for (let i = 0; i < values.length; i++) {
+    const v = values[i]!;
+    for (let j = 0; j < v.economies.length; j++)
+      economies.push(v.economies[j]!);
+    for (let j = 0; j < v.boosters.length; j++) boosters.push(v.boosters[j]!);
+    for (let j = 0; j < v.shops.length; j++) shops.push(v.shops[j]!);
+  }
   const result: CommerceContent = {
     schemaVersion: 1,
-    economies: values.flatMap((v) => v.economies),
-    boosters: values.flatMap((v) => v.boosters),
-    shops: values.flatMap((v) => v.shops),
+    economies,
+    boosters,
+    shops,
   };
-  for (const kind of ["economies", "boosters", "shops"] as const)
-    if (!unique(result[kind].map((v) => v.id)))
-      throw new Error("COMMERCE_IDENTITY_CONFLICT");
+  if (
+    !uniqueIds(result.economies) ||
+    !uniqueIds(result.boosters) ||
+    !uniqueIds(result.shops)
+  )
+    throw new Error("COMMERCE_IDENTITY_CONFLICT");
   if (!validateCommerce(result)) throw new Error("COMMERCE_INVALID");
   return result;
 }

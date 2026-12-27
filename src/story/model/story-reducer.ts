@@ -3,7 +3,10 @@ import type { DeckBuilderCardView } from "../../decks/catalog/index.ts";
 import {
   isSetReleased,
   contentsOf,
+  hasShopOffer,
   resolveCardRarity,
+  shopProductById,
+  shopSetById,
   type ShopSetData,
 } from "../shop/data/shop-set-data.ts";
 import { boosterSize } from "../shop/data/pack-generator.ts";
@@ -101,11 +104,69 @@ export type StoryCommand =
   | { readonly type: "deck-set-default"; readonly id: string | null }
   | { readonly type: "reset" };
 
+type ReducerStoryDocument = Pick<
+  StoryDocument,
+  "choiceResponses" | "laterAcknowledgments"
+> &
+  Partial<Pick<StoryDocument, "beats" | "chain">>;
+
+interface StoryDocumentLookup {
+  readonly beatsRef: StoryDocument["beats"] | undefined;
+  readonly chainRef: StoryDocument["chain"] | undefined;
+  readonly beatIndexById: ReadonlyMap<string, number>;
+  readonly nodeByBeatId: ReadonlyMap<
+    string,
+    NonNullable<StoryDocument["chain"]>["nodes"][number]
+  >;
+}
+
+const documentLookupCache = new WeakMap<
+  ReducerStoryDocument,
+  StoryDocumentLookup
+>();
+
+function storyDocumentLookup(
+  document: ReducerStoryDocument,
+): StoryDocumentLookup {
+  const cached = documentLookupCache.get(document);
+  if (
+    cached !== undefined &&
+    cached.beatsRef === document.beats &&
+    cached.chainRef === document.chain
+  ) {
+    return cached;
+  }
+  const beatIndexById = new Map<string, number>();
+  if (document.beats !== undefined) {
+    for (let i = 0; i < document.beats.length; i++) {
+      const id = document.beats[i]!.id;
+      if (!beatIndexById.has(id)) beatIndexById.set(id, i);
+    }
+  }
+  const nodeByBeatId = new Map<
+    string,
+    NonNullable<StoryDocument["chain"]>["nodes"][number]
+  >();
+  if (document.chain !== undefined) {
+    for (let i = 0; i < document.chain.nodes.length; i++) {
+      const node = document.chain.nodes[i]!;
+      if (!nodeByBeatId.has(node.beatId)) nodeByBeatId.set(node.beatId, node);
+    }
+  }
+  const lookup: StoryDocumentLookup = {
+    beatsRef: document.beats,
+    chainRef: document.chain,
+    beatIndexById,
+    nodeByBeatId,
+  };
+  documentLookupCache.set(document, lookup);
+  return lookup;
+}
+
 export function reduceStory(
   state: StoryState,
   command: StoryCommand,
-  document?: Pick<StoryDocument, "choiceResponses" | "laterAcknowledgments"> &
-    Partial<Pick<StoryDocument, "beats" | "chain">>,
+  document?: ReducerStoryDocument,
   shop?: StoryShopContext,
 ): StoryState {
   return rememberStoryStateTransition(
@@ -117,8 +178,7 @@ export function reduceStory(
 function reduceStoryCommand(
   state: StoryState,
   command: StoryCommand,
-  document?: Pick<StoryDocument, "choiceResponses" | "laterAcknowledgments"> &
-    Partial<Pick<StoryDocument, "beats" | "chain">>,
+  document?: ReducerStoryDocument,
   shop?: StoryShopContext,
 ): StoryState {
   switch (command.type) {
@@ -132,9 +192,9 @@ function reduceStoryCommand(
       return {
         ...initial,
         narrativeIndex: document?.chain
-          ? document.beats!.findIndex(
-              (b) => b.id === document.chain!.entryBeatId,
-            )
+          ? (storyDocumentLookup(document).beatIndexById.get(
+              document.chain.entryBeatId,
+            ) ?? -1)
           : initial.narrativeIndex,
         ...(document?.chain
           ? { visitedBeatIds: [document.chain.entryBeatId] }
@@ -164,9 +224,12 @@ function reduceStoryCommand(
       if (state.screen !== "narrative" || state.lastInputId === command.inputId)
         return state;
       if (document?.chain) {
-        const node = document.chain.nodes.find(
-          (n) => n.beatId === document.beats?.[state.narrativeIndex]?.id,
-        );
+        const lookup = storyDocumentLookup(document);
+        const currentBeatId = document.beats?.[state.narrativeIndex]?.id;
+        const node =
+          currentBeatId === undefined
+            ? undefined
+            : lookup.nodeByBeatId.get(currentBeatId);
         if (!node || node.choices.length) return state;
         if (node.next === null)
           return {
@@ -181,7 +244,7 @@ function reduceStoryCommand(
             ...(state.visitedBeatIds ?? [node.beatId]),
             node.next,
           ].slice(-500),
-          narrativeIndex: document.beats!.findIndex((b) => b.id === node.next),
+          narrativeIndex: lookup.beatIndexById.get(node.next) ?? -1,
           lastInputId: command.inputId,
         };
       }
@@ -192,9 +255,12 @@ function reduceStoryCommand(
       };
     case "choose":
       if (document?.chain && state.screen === "narrative") {
-        const node = document.chain.nodes.find(
-          (n) => n.beatId === document.beats?.[state.narrativeIndex]?.id,
-        );
+        const lookup = storyDocumentLookup(document);
+        const currentBeatId = document.beats?.[state.narrativeIndex]?.id;
+        const node =
+          currentBeatId === undefined
+            ? undefined
+            : lookup.nodeByBeatId.get(currentBeatId);
         const selected = node?.choices.find((c) => c.id === command.choice);
         if (!selected) return state;
         return {
@@ -205,9 +271,7 @@ function reduceStoryCommand(
           ].slice(-500),
           choice: command.choice,
           choiceResponse: document.choiceResponses[command.choice] ?? null,
-          narrativeIndex: document.beats!.findIndex(
-            (b) => b.id === selected.target,
-          ),
+          narrativeIndex: lookup.beatIndexById.get(selected.target) ?? -1,
         };
       }
       if (
@@ -321,9 +385,10 @@ function reduceStoryCommand(
     case "buy-single": {
       if (state.screen !== "shop-cards") return state;
       if (!isShopRarity(command.rarity)) return state;
-      const offer = shop?.data.sets
-        .find((set) => set.id === state.shopSetId)
-        ?.cards.find((card) => card.code === command.code);
+      const offer = shopSetById(
+        shop?.data ?? null,
+        state.shopSetId,
+      )?.cards.find((card) => card.code === command.code);
       if (
         shop !== undefined &&
         (shop.data.singles === false || offer === undefined)
@@ -366,8 +431,7 @@ function reduceStoryCommand(
       if (!Number.isInteger(count) || count < 1) return state;
       const cost =
         count *
-        (shop?.data.sets.find((set) => set.id === setId)?.priceDp ??
-          PACK_PRICE_DP);
+        (shopSetById(shop?.data ?? null, setId)?.priceDp ?? PACK_PRICE_DP);
       if (
         !Number.isSafeInteger(count) ||
         !Number.isSafeInteger(cost) ||
@@ -393,9 +457,7 @@ function reduceStoryCommand(
         let cursor = 0;
         for (const pick of picks) {
           const contents = contentsOf(shop.data, pick.setId);
-          const product = shop.data.products?.find(
-            (product) => product.id === pick.setId,
-          );
+          const product = shopProductById(shop.data, pick.setId);
           if (
             !contents.length ||
             !Number.isSafeInteger(pick.count) ||
@@ -407,18 +469,12 @@ function reduceStoryCommand(
           for (let index = 0; index < pick.count; index++) {
             if (packSizes.length >= 1000) return state;
             packSizes.push(size);
-            const pack = cards.slice(cursor, cursor + size);
-            if (
-              pack.length !== size ||
-              pack.some(
-                (card) =>
-                  !contents.some(
-                    (offer) =>
-                      offer.code === card.code && offer.rarity === card.rarity,
-                  ),
-              )
-            )
-              return state;
+            if (cursor + size > cards.length) return state;
+            for (let offset = 0; offset < size; offset++) {
+              const card = cards[cursor + offset]!;
+              if (!hasShopOffer(shop.data, pick.setId, card.code, card.rarity))
+                return state;
+            }
             cursor += size;
           }
         }
